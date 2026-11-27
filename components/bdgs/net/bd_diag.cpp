@@ -49,6 +49,8 @@ static constexpr uint32_t kFirstReportMs = 60 * 1000;
 static constexpr uint32_t kRssiSampleMs = 60 * 1000;
 static constexpr int kTimeoutMs = 5000;
 static constexpr uint32_t kRetryMs = 60000;
+static constexpr uint32_t kTlsMinBlock = 18 * 1024;
+static constexpr uint32_t kTlsMinFree = 32 * 1024;
 static constexpr int kMaxStations = 64;
 static const char* kNvsNamespace = "gs_diag";
 // Packet history: one upload a minute, of packets that are final (a repeated
@@ -356,6 +358,15 @@ static int post_json(const char* url, const String& body, char* response, size_t
   // on top: what was there before the attempt tells a memory failure apart.
   const uint32_t heapFree = (uint32_t)esp_get_free_heap_size();
   const uint32_t heapBlock = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  // A handshake took up to 24 kB (measured), the 16 kB receive buffer in one
+  // piece. Short of that it would fail, or abort the station on an allocation
+  // further down; better to try again a minute later.
+  if (heapBlock < kTlsMinBlock || heapFree < kTlsMinFree) {
+    snprintf(s_fail_reason, sizeof(s_fail_reason),
+             "skipped, not enough memory for TLS: %u kB free, %u kB in one piece",
+             (unsigned)(heapFree / 1024), (unsigned)(heapBlock / 1024));
+    return -1;
+  }
   esp_http_client_config_t cfg = {};
   cfg.url = url;
   cfg.method = HTTP_METHOD_POST;

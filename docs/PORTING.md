@@ -40,7 +40,7 @@ Three edits were needed in otherwise untouched files:
 | `power_management.cpp` | `power/bd_power.cpp` + `esp_pm` |
 | `esp32FOTA` | `ota/bd_fwupdate.cpp` |
 | `Preferences`, `WiFiClient`, `HTTPClient`, `TimeLib`, `String`, `Serial` | `components/compat/` |
-| `DNSServer` | `dns_task` in `net/bd_net.cpp` |
+| `DNSServer` | `dns_recv()` in `net/bd_net.cpp`, a callback in the lwIP thread |
 | `LittleFS` (Arduino) | `joltwallet/littlefs` via `storage/bd_storage.cpp` |
 
 The websocket JSON contract is unchanged, including field names and the
@@ -70,7 +70,7 @@ The Arduino build was single threaded. Added locks:
 - `store_lock()` around `weatherStore` / `trackingStore` / `hwInfoStore`
   (radio task writes, web task reads).
 - `settings_lock()` around settings writes.
-- `aprs_lock()` around every `Aprs` call - the APRS task runs `aprs.run()` while
+- `aprs_lock()` around every `Aprs` call - the net task runs `aprs.run()` while
   the radio task calls `sendTrackingData()` / `sendWeatherData()`, which share
   one socket.
 - `bd_radio_lock()` for exclusive radio access; the LoRa OTA gateway holds it for
@@ -213,7 +213,7 @@ path as esp32FOTA):
   `net` task's 5 KB stack (HTTP client + manifest JSON + a 1 KB stack buffer) and
   sent the station into a reboot loop 11 s after every boot. The LoRa OTA gateway
   has the same profile and runs in the radio task. Both tasks now have 8 KB, the
-  buffer moved to the heap, and the power task logs every task's stack headroom
+  buffer moved to the heap, and the housekeeping task logs every task's stack headroom
   after boot and hourly (`net` keeps ~4 KB free after an update check).
 
 2026-10-24, unattended rollout end to end, against a local copy of the update

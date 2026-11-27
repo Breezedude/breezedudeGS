@@ -1,0 +1,18 @@
+{
+  "_about": "Read by scripts/check_memory.py, which explains the fields.",
+  "reserve_bytes": 16384,
+  "wifi_frame_bytes": 1700,
+  "client_sockets": 2,
+  "server_sockets": "components/bdgs/web/bd_http.cpp:config\\.max_open_sockets = (\\d+)",
+  "other_stacks": {
+    "httpd": "components/bdgs/web/bd_http.cpp:config\\.stack_size = (\\d+)"
+  },
+  "source_dirs": ["components", "main"],
+  "targets": {
+    "esp32s3": {
+      "_how": "startup_other_bytes = heap - task stacks - WiFi static receive buffers - 'heap after house task' from the boot log of a CONFIG_HEAP_TASK_TRACKING build. Measure again after an ESP-IDF update or a change to what starts at boot (WiFi mode, light sleep options, file system).",
+      "measured": "2026-11-27, Heltec V3, ESP-IDF 5.5.6",
+      "startup_other_bytes": 124904
+    }
+  }
+}

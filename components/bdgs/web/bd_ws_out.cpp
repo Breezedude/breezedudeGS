@@ -4,8 +4,9 @@
 // The memory is reserved once and a broadcast is stored once, however many
 // clients there are. Only one job for the HTTP server task, which owns the
 // sockets, is ever queued: esp_http_server takes its jobs through a mailbox with
-// six slots and silently loses what does not fit. That can still hit the one job,
-// without an error, so a job that did not run in time counts as lost.
+// six slots and refuses what does not fit (ESP-IDF 5.5.6; earlier versions lost it
+// without an error). A refused job is queued again, one that did not run in time
+// counts as lost.
 //
 // When a ring is full the oldest frame goes. A client that had not received it
 // yet is told {"resync":true} and fetches /api/snapshot, so nothing is lost
@@ -26,7 +27,7 @@
 static const char* TAG = "wsout";
 
 // Powers of two: read and write positions run freely and are masked.
-static constexpr uint32_t kEventBytes = 16 * 1024;
+static constexpr uint32_t kEventBytes = 8 * 1024;
 static constexpr uint32_t kReplyBytes = 4 * 1024;
 static constexpr size_t kMaxFrame = 3072;
 static constexpr int kMaxClients = 7;
@@ -35,7 +36,11 @@ static constexpr int kFramesPerPass = 8;
 static constexpr uint32_t kStallCloseMs = 30000;
 static constexpr int kBroadcast = -1;
 static constexpr uint32_t kHeapFloor = 16 * 1024;
-static constexpr uint32_t kJobLostMs = 1000;
+// Since ESP-IDF 5.5.6 httpd_queue_work() reports a full queue instead of
+// dropping the job, so a queued job runs - only late while the server task is
+// busy, e.g. with an upload. Queuing another every second then filled the
+// six-slot queue, and the server could no longer accept connections.
+static constexpr uint32_t kJobLostMs = 30000;
 
 struct FrameHead {
   uint16_t len;

@@ -45,7 +45,7 @@ extern Aprs aprs;
 void update_aprs_settings();
 
 // The APRS client was written for a single-threaded loop(): its socket is now
-// touched by the APRS task (run) and by the radio task (sendTrackingData,
+// touched by the net task (run) and by the radio task (sendTrackingData,
 // sendWeatherData), so every call goes through this lock.
 void aprs_lock();
 void aprs_unlock();

@@ -9,6 +9,7 @@
 #include <RadioLib.h>
 
 #include "helper.h"
+#include "bd_net.h"
 
 // ESP-IDF port: receivedFlag is no longer a plain bool. The DIO1 line doubles
 // as the light-sleep wake source, which only works level triggered, so the flag
@@ -270,7 +271,9 @@ static bool processConfigUpdate(const String& fanetId, uint32_t nonce = 0u) {
   for(int attempt = 0; attempt < 16; ++attempt) {
     ConfigPendingResponse response;
 
-    if(!queryPendingConfigs(fanetId, response)) {
+    // HTTP runs in the net task: the radio task's stack is not sized for it.
+    bool queried = false;
+    if(!bd_net_run([&]() { queried = queryPendingConfigs(fanetId, response); }) || !queried) {
       return confirmed;
     }
 
@@ -319,7 +322,9 @@ static bool processConfigUpdate(const String& fanetId, uint32_t nonce = 0u) {
     }
 
     // Confirm to backend only after device confirmed successful application
-    if(!confirmConfigTransmission(response.sessionId)) {
+    bool confirmedToBackend = false;
+    if(!bd_net_run([&]() { confirmedToBackend = confirmConfigTransmission(response.sessionId); }, 8000) ||
+       !confirmedToBackend) {
       config_status("Config: failed to confirm to backend");
       return confirmed;
     }

@@ -85,11 +85,13 @@ The point of the task rewrite. Every task blocks instead of polling:
 - **radio** waits on the SX126x/SX127x DIO1 interrupt, which is also the GPIO
   light-sleep wake source (level triggered - the only kind `gpio_wakeup_enable`
   accepts). No packet is lost while the CPU is asleep.
-- **net** blocks on a notification with a one-second ceiling for reconnects.
+- **net** blocks on a notification with a one-second ceiling for reconnects
+  (half a second while the OGN uplink is on, which it also runs).
 - **http** blocks in `select()`; WiFi stays associated through DTIM-based modem
   sleep (`WIFI_PS_MAX_MODEM`, `listen_interval = 3`), so the web UI and the APRS
   connection keep working.
-- **power** wakes every 5 s for the battery ADC and the sleep schedule.
+- **house** wakes on the user button and every 2 s for serial provisioning;
+  every 5 s it does the battery ADC and the sleep schedule.
 
 Sleep is held off while a USB host has the console open
 (`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION`), during the configurable boot grace
@@ -100,6 +102,51 @@ Expect the deepest sleep with FANET only. With FLARM or ADS-L reception enabled
 the scheduler has to hit transmit windows every few seconds, so the CPU wakes
 accordingly - `flarm_scheduler_next_delay_ms()` keeps those wake-ups as rare as
 the duty profile allows.
+
+## Memory: stacks and heap
+
+On the ESP32-S3 the heap is what is left of ~340 kB after the program's data
+and the code placed in RAM. A failed allocation ends in a restart, and a stack
+that is too small in a restart under whatever combination of events reaches
+its deepest path. Neither can be found by trying combinations, so both are
+added up from the build. Two scripts run after every link and fail the build
+(ESP32-S3 only):
+
+- **`scripts/check_stack.py`** - deepest call path per task against its stack
+  size, from the compiler's call graph (`-fcallgraph-info=su`, one `.ci` file
+  per object). `-v` prints the path. What the compiler cannot see - calls
+  through pointers, virtual calls, libraries without a call graph - is
+  described in `scripts/stack_budget.json`; `--unresolved` lists indirect calls
+  nobody described. After adding a callback, a virtual interface or a task,
+  add it there.
+- **`scripts/check_memory.py`** - heap after start minus the most the network
+  can hold at once (WiFi frames in both directions, a full TCP send buffer on
+  every socket) must leave the reserve in `scripts/memory_budget.json`. The
+  part of start-up that cannot be calculated is a measured number in that
+  file.
+
+The station logs what it really uses: `stack headroom` two minutes after start
+and then hourly. A test build with `CONFIG_HEAP_TASK_TRACKING=y` (local
+`sdkconfig` only) also logs `heap after ...` for every start step and answers
+the websocket command `heap` with current and peak use per task.
+
+Rules that keep the numbers small and bounded:
+
+- **Few tasks.** Every task needs a stack for its worst path. There are four:
+  `radio`, `net`, `httpd` (ESP-IDF's web server) and `house` (button, serial
+  provisioning, power). The captive portal DNS is a callback in the lwIP
+  thread.
+- **HTTP and TLS only in the net task.** Its stack is the one sized for them.
+  Other tasks hand such calls over with `bd_net_run()` and wait; the sensor
+  update does this for its backend calls.
+- **Code in flash.** FreeRTOS, heap, ring buffer and SPI master code is placed
+  in flash (`sdkconfig.defaults`, "Code out of RAM"): 27 kB of heap. WiFi
+  keeps only its light-sleep path in RAM.
+- **Bounded buffers.** WiFi dynamic buffers 8 + 8, TCP send buffer 3
+  segments, five web server sockets, an 8 kB ring for live data.
+- **Ask before a big allocation.** A TLS connection starts only with enough
+  heap free in one piece (`kTlsMinFree`, `kTlsMinBlock` in `bd_diag.cpp`) and
+  is tried again later otherwise.
 
 ## Releasing
 

@@ -434,14 +434,18 @@ static esp_err_t update_handler(httpd_req_t* req) {
   const size_t declared_total = req->content_len;
 
   char buffer[1024];
+  // The upload runs in the web server's only task: a client that went away
+  // without closing would otherwise hold the whole web server for good.
+  int timeouts = 0;
   while (remaining > 0) {
     int received = httpd_req_recv(req, buffer, remaining < sizeof(buffer) ? remaining : sizeof(buffer));
     if (received <= 0) {
-      if (received == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      if (received == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
       state.failed = true;
-      state.message = "upload aborted by the client";
+      state.message = received == HTTPD_SOCK_ERR_TIMEOUT ? "upload stalled" : "upload aborted by the client";
       break;
     }
+    timeouts = 0;
     remaining -= received;
 
     if (!in_data) {
@@ -601,9 +605,11 @@ bool bd_web_start() {
   config.server_port = 80;
   config.ctrl_port = 32768;
   config.max_uri_handlers = 8;
-  config.max_open_sockets = 7;
+  // Each open socket may hold a TCP send buffer of lwIP heap; a browser
+  // needs two or three.
+  config.max_open_sockets = 5;
   config.lru_purge_enable = true;
-  config.stack_size = 10240;
+  config.stack_size = 7168;
   config.recv_wait_timeout = 10;
   config.send_wait_timeout = 5;
   config.uri_match_fn = httpd_uri_match_wildcard;

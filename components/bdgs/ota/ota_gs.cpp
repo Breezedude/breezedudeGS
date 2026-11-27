@@ -721,6 +721,14 @@ static void notifyNoUpdate(const OtaAnnouncement& ann) {
 // update in the radio task.
 static SemaphoreHandle_t s_store_mutex = nullptr;
 
+// The HTTP calls of an update run in the net task (bd_net_run): its stack is
+// the one sized for HTTP and TLS. How long the radio task waits for the net
+// task to take such a call. The sensor listens for an answer for 15 s, so
+// the update check gives up early; reports are not urgent, but the radio does
+// not receive while it waits.
+static constexpr uint32_t OTA_GS_NET_CHECK_WAIT_MS = 4000;
+static constexpr uint32_t OTA_GS_NET_REPORT_WAIT_MS = 8000;
+
 static bool storeTryLock(TickType_t wait) {
   if(!s_store_mutex) {
     return false;
@@ -1082,32 +1090,38 @@ static void postOtaStats(const OtaAnnouncement& ann, const OtaManifest& manifest
                      "&success=" + String(success ? 1 : 0) +
                      "&abortSeq=" + String(abortSeq);
 
-  WiFiClient plainClient;
-  WiFiClientSecure secureClient;
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  // In the net task: the radio task's stack is not sized for HTTP and TLS.
+  const bool ran = bd_net_run([&]() {
+    WiFiClient plainClient;
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
 
-  bool began;
-  if(url.startsWith("https://")) {
-    secureClient.setInsecure();
-    secureClient.setTimeout(10000);
-    began = http.begin(secureClient, url);
-  } else {
-    plainClient.setTimeout(10000);
-    began = http.begin(plainClient, url);
-  }
-  if(!began) {
-    ota_status("OTA: stats upload begin failed");
-    return;
-  }
+    bool began;
+    if(url.startsWith("https://")) {
+      secureClient.setInsecure();
+      secureClient.setTimeout(10000);
+      began = http.begin(secureClient, url);
+    } else {
+      plainClient.setTimeout(10000);
+      began = http.begin(plainClient, url);
+    }
+    if(!began) {
+      ota_status("OTA: stats upload begin failed");
+      return;
+    }
 
-  http.addHeader("Content-Type", "application/octet-stream");
-  http.addHeader("ID", settings.deviceName);
-  const int code = http.POST(payload.data(), payload.size());
-  if(code != HTTP_CODE_OK && code != HTTP_CODE_CREATED && code != HTTP_CODE_NO_CONTENT) {
-    ota_status(String("OTA: stats upload HTTP error ") + code);
+    http.addHeader("Content-Type", "application/octet-stream");
+    http.addHeader("ID", settings.deviceName);
+    const int code = http.POST(payload.data(), payload.size());
+    if(code != HTTP_CODE_OK && code != HTTP_CODE_CREATED && code != HTTP_CODE_NO_CONTENT) {
+      ota_status(String("OTA: stats upload HTTP error ") + code);
+    }
+    http.end();
+  }, OTA_GS_NET_REPORT_WAIT_MS);
+  if(!ran) {
+    ota_status("OTA: stats upload skipped, network task busy");
   }
-  http.end();
 }
 
 static const char* preloadStateText(uint8_t state) {
@@ -1240,52 +1254,57 @@ static void reportOtaResult(const OtaAnnouncement& ann, const OtaManifest& manif
     return;
   }
 
-  JsonDocument doc;
-  doc["vendor"] = ann.vendor;
-  doc["address"] = ann.address;
-  doc["nonce"] = ann.nonce;
-  doc["version_bcd"] = ann.versionBcd;
-  doc["target_version_bcd"] = manifest.targetVersionBcd;
-  doc["ota_proto"] = ann.otaProto;
-  doc["stage"] = stage;
-  doc["result"] = strcmp(reason, "success") == 0 ? "ok" : "failed";
-  doc["reason"] = reason;
-  if(detail.length()) {
-    doc["detail"] = detail;
-  }
-  doc["ms_check"] = attempt.checkMs;
-  doc["ms_download"] = attempt.downloadMs;
-  doc["ms_since_announce"] = millis() - attempt.announceMs;
-  doc["chunks_sent"] = attempt.chunksSent;
-  doc["total_chunks"] = attempt.totalChunks;
-  doc["gs_fw"] = fw_version;
-  // Link and handshake details, for the update statistics: how well this
-  // station heard the announcement, how many START packets it took, and
-  // whether FLARM/ADS-L share the radio.
-  doc["ann_rssi"] = ann.rssi;
-  doc["ann_snr"] = roundf(ann.snr * 10.0f) / 10.0f;
-  doc["start_sends"] = attempt.startSends;
-  doc["start_ack_ms"] = attempt.startAckMs;
-  doc["fsk"] = flarm_enabled() || adsl_enabled();
-  String body;
-  serializeJson(doc, body);
-  Serial.println("OTA: result report " + body);
+  const bool ran = bd_net_run([&]() {
+    JsonDocument doc;
+    doc["vendor"] = ann.vendor;
+    doc["address"] = ann.address;
+    doc["nonce"] = ann.nonce;
+    doc["version_bcd"] = ann.versionBcd;
+    doc["target_version_bcd"] = manifest.targetVersionBcd;
+    doc["ota_proto"] = ann.otaProto;
+    doc["stage"] = stage;
+    doc["result"] = strcmp(reason, "success") == 0 ? "ok" : "failed";
+    doc["reason"] = reason;
+    if(detail.length()) {
+      doc["detail"] = detail;
+    }
+    doc["ms_check"] = attempt.checkMs;
+    doc["ms_download"] = attempt.downloadMs;
+    doc["ms_since_announce"] = millis() - attempt.announceMs;
+    doc["chunks_sent"] = attempt.chunksSent;
+    doc["total_chunks"] = attempt.totalChunks;
+    doc["gs_fw"] = fw_version;
+    // Link and handshake details, for the update statistics: how well this
+    // station heard the announcement, how many START packets it took, and
+    // whether FLARM/ADS-L share the radio.
+    doc["ann_rssi"] = ann.rssi;
+    doc["ann_snr"] = roundf(ann.snr * 10.0f) / 10.0f;
+    doc["start_sends"] = attempt.startSends;
+    doc["start_ack_ms"] = attempt.startAckMs;
+    doc["fsk"] = flarm_enabled() || adsl_enabled();
+    String body;
+    serializeJson(doc, body);
+    Serial.println("OTA: result report " + body);
 
-  WiFiClient client;
-  HTTPClient http;
-  http.setConnectTimeout(OTA_GS_RESULT_TIMEOUT_MS);
-  http.setTimeout(OTA_GS_RESULT_TIMEOUT_MS);
-  if(!http.begin(client, OTA_GS_RESULT_URL)) {
-    ota_status("OTA: result report begin failed");
-    return;
+    WiFiClient client;
+    HTTPClient http;
+    http.setConnectTimeout(OTA_GS_RESULT_TIMEOUT_MS);
+    http.setTimeout(OTA_GS_RESULT_TIMEOUT_MS);
+    if(!http.begin(client, OTA_GS_RESULT_URL)) {
+      ota_status("OTA: result report begin failed");
+      return;
+    }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("ID", settings.deviceName);
+    const int code = http.POST(body);
+    if(code <= 0) {
+      ota_status(String("OTA: result report failed ") + code);
+    }
+    http.end();
+  }, OTA_GS_NET_REPORT_WAIT_MS);
+  if(!ran) {
+    ota_status("OTA: result report skipped, network task busy");
   }
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("ID", settings.deviceName);
-  const int code = http.POST(body);
-  if(code <= 0) {
-    ota_status(String("OTA: result report failed ") + code);
-  }
-  http.end();
 }
 
 void ota_gs_begin() {
@@ -1586,7 +1605,13 @@ void ota_gs_try_update(const hwInfoData& info) {
   ota_status(String("OTA: request from ") + deviceId + " with version " + formatVersionBcd(ann.versionBcd));
 
   String error;
-  bool ok = queryBackend(ann, manifest, error);
+  bool ok = false;
+  if(!bd_net_run([&]() { ok = queryBackend(ann, manifest, error); }, OTA_GS_NET_CHECK_WAIT_MS)) {
+    ota_status("OTA: network task busy, the update check follows with the next announcement");
+    recordOtaHistory(ann, 0, "net_busy");
+    s_busy = false;
+    return;
+  }
   attempt.checkMs = millis() - attempt.announceMs;
   if(!ok) {
     if(error.length()) {
@@ -1659,7 +1684,11 @@ void ota_gs_try_update(const hwInfoData& info) {
     return;
   }
   const uint32_t downloadStartMs = millis();
-  const bool downloaded = obtainFirmwareImage(manifest, firmwareImage, cached, error);
+  bool downloaded = false;
+  if(!bd_net_run([&]() { downloaded = obtainFirmwareImage(manifest, firmwareImage, cached, error); },
+                 OTA_GS_NET_CHECK_WAIT_MS)) {
+    error = "network task busy";
+  }
   storeUnlock();
   attempt.downloadMs = cached ? 0 : millis() - downloadStartMs;
   if(downloaded) {

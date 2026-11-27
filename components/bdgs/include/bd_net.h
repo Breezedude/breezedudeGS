@@ -1,4 +1,5 @@
-// WiFi, SNTP, captive portal DNS and the outbound HTTP forward queue.
+// WiFi, SNTP, captive portal DNS, the outbound HTTP forward queue and the
+// OGN uplink.
 //
 // Replaces run_wifi() from the Arduino build: the state machine is driven by
 // esp_wifi events plus a one-second tick, instead of being polled from loop().
@@ -6,9 +7,25 @@
 
 #include <Arduino.h>
 
+#include <type_traits>
+
 #include "types.h"
 
 void bd_net_start();
+
+// Runs fn(arg) in the net task and waits for it. HTTP and TLS need a deep
+// stack, and the net task is the one sized for it: other tasks hand such calls
+// over instead of each carrying that stack. False when the net task did not
+// get to it within startTimeoutMs (it is in a transfer of its own); fn was not
+// called then. Once started, the caller waits until fn has returned, so fn may
+// use the caller's variables.
+bool bd_net_call(void (*fn)(void*), void* arg, uint32_t startTimeoutMs);
+
+template <typename F>
+bool bd_net_run(F&& f, uint32_t startTimeoutMs = 4000) {
+  typedef typename std::remove_reference<F>::type Fn;
+  return bd_net_call([](void* p) { (*static_cast<Fn*>(p))(); }, (void*)&f, startTimeoutMs);
+}
 
 bool bd_net_sta_connected();
 String bd_net_sta_ip();

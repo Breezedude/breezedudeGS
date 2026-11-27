@@ -2,15 +2,18 @@
 // monitoring and the scheduled deep-sleep window.
 //
 // Light sleep is what this port is for. It works because every task blocks:
-// the radio task on the DIO1 interrupt, the net task on a notification, the web
-// server on its sockets. The idle task then powers the CPU down and the chip
-// wakes on a LoRa packet, a WiFi beacon or the next scheduler deadline.
+// the radio task on the DIO1 interrupt, the net and housekeeping tasks on a
+// notification, the web server on its sockets. The idle task then powers the
+// CPU down and the chip wakes on a LoRa packet, a WiFi beacon or the next
+// scheduler deadline.
 #pragma once
 
 #include <Arduino.h>
 
 void bd_power_init();
-void bd_power_start();
+// Battery, sleep schedule, PM locks and the rollback confirmation. Called by
+// the housekeeping task on every wake-up; does its work every five seconds.
+void bd_power_tick();
 
 float getBatteryVoltage();
 void configureTimeZoneFromLocation();

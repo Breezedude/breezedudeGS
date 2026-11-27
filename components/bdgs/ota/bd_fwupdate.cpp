@@ -296,7 +296,7 @@ static bool install_web_image(const String& url) {
   return ok;
 }
 
-// A freshly installed image stays "pending verification" until the power task
+// A freshly installed image stays "pending verification" until the housekeeping task
 // confirms it. Until then it must not replace the web UI: if it is rolled back,
 // the previous firmware would be left with a UI it cannot get rid of, because
 // the channel only offers the newest one.
@@ -327,7 +327,7 @@ static bool sync_web_ui(const FwManifestEntry& entry) {
   const bool matching = entry.version == fw_version;
   if (present && !matching) return true;
 
-  // An unconfirmed image keeps the existing UI for now; the power task runs
+  // An unconfirmed image keeps the existing UI for now; the housekeeping task runs
   // another check right after confirming it. A missing UI is replaced at once.
   if (present && !running_image_confirmed()) {
     webconsole_print("Web UI update waits until firmware " + fw_version + " is confirmed");

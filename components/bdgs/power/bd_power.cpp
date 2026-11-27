@@ -363,8 +363,7 @@ void bd_power_init() {
 // boot phase (first update check done) and then hourly, so stack sizes can be
 // set from measurements instead of guesses.
 static void log_stack_headroom() {
-  static const char* const kTasks[] = {"radio", "net",    "httpd", "aprs",
-                                       "power", "serial", "dns",   "button"};
+  static const char* const kTasks[] = {"radio", "net", "httpd", "house", "tiT", "sys_evt", "wifi"};
   char line[160];
   int len = snprintf(line, sizeof(line), "stack headroom:");
   for (const char* name : kTasks) {
@@ -376,12 +375,19 @@ static void log_stack_headroom() {
   ESP_LOGI(TAG, "%s", line);
 }
 
-static void power_task(void*) {
-  const uint32_t boot_hold_ms = (uint32_t)CONFIG_BDGS_SLEEP_HOLD_AFTER_BOOT_S * 1000UL;
-  uint32_t last_stack_log_ms = 0;
-  bool confirmed = false;
+void bd_power_tick() {
+  static const uint32_t boot_hold_ms = (uint32_t)CONFIG_BDGS_SLEEP_HOLD_AFTER_BOOT_S * 1000UL;
+  static uint32_t last_stack_log_ms = 0;
+  static bool confirmed = false;
+  static uint32_t last_tick_ms = 0;
+  static bool ticked = false;
 
-  for (;;) {
+  // The housekeeping task wakes more often than this needs to run.
+  if (ticked && millis() - last_tick_ms < 5000UL) return;
+  ticked = true;
+  last_tick_ms = millis();
+
+  {
     if (s_boot_hold_active && millis() > boot_hold_ms) {
       s_boot_hold_active = false;
       bd_power_hold_awake(false);
@@ -436,8 +442,5 @@ static void power_task(void*) {
     }
 
     handle_battery_and_sleep();
-    vTaskDelay(pdMS_TO_TICKS(5000));
   }
 }
-
-void bd_power_start() { xTaskCreate(power_task, "power", 5120, nullptr, 2, nullptr); }

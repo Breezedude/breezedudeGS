@@ -4,6 +4,8 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <lwip/sockets.h>
+#include <lwip/tcpip.h>
+#include <lwip/udp.h>
 
 #include "bd_console.h"
 #include "bd_fwupdate.h"
@@ -21,6 +23,7 @@
 #include "ota_gs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char* TAG = "net";
@@ -613,69 +616,65 @@ static void set_mode(wifi_mode_t mode) {
 
 // --- captive portal DNS -----------------------------------------------------
 // Answers every A query with the AP address so phones pop the config page.
-static void dns_task(void*) {
-  int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (sock < 0) {
-    ESP_LOGE(TAG, "DNS socket failed");
-    vTaskDelete(nullptr);
-    return;
-  }
-
-  struct sockaddr_in bind_addr = {};
-  bind_addr.sin_family = AF_INET;
-  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  bind_addr.sin_port = htons(53);
-  if (bind(sock, (struct sockaddr*)&bind_addr, sizeof(bind_addr)) < 0) {
-    ESP_LOGE(TAG, "DNS bind failed: %d", errno);
-    close(sock);
-    vTaskDelete(nullptr);
-    return;
-  }
-
-  uint8_t packet[256];
-  for (;;) {
-    struct sockaddr_in from = {};
-    socklen_t from_len = sizeof(from);
-    int len = recvfrom(sock, packet, sizeof(packet), 0, (struct sockaddr*)&from, &from_len);
-    if (len < 12 + 5) continue;          // header + shortest possible question
-    if (!s_ap_active) continue;          // no AP, no captive portal
-    if ((packet[2] & 0x80) != 0) continue;  // responses are not ours to answer
-
+// Runs as a receive callback in the lwIP thread: a task of its own would be a
+// stack held for a handful of packets right after the AP opens.
+static void dns_recv(void*, struct udp_pcb* pcb, struct pbuf* p, const ip_addr_t* addr, u16_t port) {
+  const size_t len = p->tot_len;
+  uint8_t head[12];
+  // header + shortest possible question; responses are not ours to answer
+  if (s_ap_active && len >= 12 + 5 && len <= 240 && pbuf_copy_partial(p, head, sizeof(head), 0) == sizeof(head) &&
+      (head[2] & 0x80) == 0) {
     // Walk the single question to find where it ends.
     size_t pos = 12;
-    while (pos < (size_t)len && packet[pos] != 0) {
-      pos += packet[pos] + 1;
-      if (pos > (size_t)len) break;
+    while (pos < len) {
+      const uint8_t label = pbuf_get_at(p, (u16_t)pos);
+      if (label == 0) break;
+      pos += label + 1u;
     }
     pos += 5;  // null label + qtype + qclass
-    if (pos > (size_t)len || pos + 16 > sizeof(packet)) continue;
 
     esp_netif_ip_info_t ip = {};
     if (s_ap_netif) esp_netif_get_ip_info(s_ap_netif, &ip);
-    if (ip.ip.addr == 0) continue;
+    struct pbuf* reply = (pos <= len && ip.ip.addr != 0) ? pbuf_alloc(PBUF_TRANSPORT, (u16_t)(pos + 16), PBUF_RAM) : nullptr;
+    if (reply) {
+      uint8_t* packet = (uint8_t*)reply->payload;
+      pbuf_copy_partial(p, packet, (u16_t)pos, 0);
+      packet[2] = 0x81;  // response, recursion desired
+      packet[3] = 0x80;  // recursion available, no error
+      packet[6] = 0x00;
+      packet[7] = 0x01;  // one answer
+      packet[8] = packet[9] = packet[10] = packet[11] = 0;
 
-    packet[2] = 0x81;  // response, recursion desired
-    packet[3] = 0x80;  // recursion available, no error
-    packet[6] = 0x00;
-    packet[7] = 0x01;  // one answer
-    packet[8] = packet[9] = packet[10] = packet[11] = 0;
+      uint8_t* answer = &packet[pos];
+      answer[0] = 0xC0;  // pointer to the question's name
+      answer[1] = 0x0C;
+      answer[2] = 0x00;
+      answer[3] = 0x01;  // type A
+      answer[4] = 0x00;
+      answer[5] = 0x01;  // class IN
+      answer[6] = answer[7] = 0x00;
+      answer[8] = 0x00;
+      answer[9] = 0x3C;  // TTL 60 s
+      answer[10] = 0x00;
+      answer[11] = 0x04;  // 4 byte address
+      memcpy(&answer[12], &ip.ip.addr, 4);
 
-    uint8_t* answer = &packet[pos];
-    answer[0] = 0xC0;  // pointer to the question's name
-    answer[1] = 0x0C;
-    answer[2] = 0x00;
-    answer[3] = 0x01;  // type A
-    answer[4] = 0x00;
-    answer[5] = 0x01;  // class IN
-    answer[6] = answer[7] = 0x00;
-    answer[8] = 0x00;
-    answer[9] = 0x3C;  // TTL 60 s
-    answer[10] = 0x00;
-    answer[11] = 0x04;  // 4 byte address
-    memcpy(&answer[12], &ip.ip.addr, 4);
-
-    sendto(sock, packet, pos + 16, 0, (struct sockaddr*)&from, from_len);
+      udp_sendto(pcb, reply, addr, port);
+      pbuf_free(reply);
+    }
   }
+  pbuf_free(p);
+}
+
+// lwIP thread.
+static void dns_start(void*) {
+  struct udp_pcb* pcb = udp_new_ip_type(IPADDR_TYPE_V4);
+  if (!pcb || udp_bind(pcb, IP4_ADDR_ANY, 53) != ERR_OK) {
+    ESP_LOGE(TAG, "DNS responder could not be set up");
+    if (pcb) udp_remove(pcb);
+    return;
+  }
+  udp_recv(pcb, dns_recv, nullptr);
 }
 
 // --- blocking connect for serial provisioning -------------------------------
@@ -922,19 +921,101 @@ static void net_tick() {
   }
 }
 
+// --- calls handed over by other tasks ---------------------------------------
+enum : uint8_t { CALL_IDLE, CALL_QUEUED, CALL_RUNNING };
+static portMUX_TYPE s_call_mux = portMUX_INITIALIZER_UNLOCKED;
+static void (*s_call_fn)(void*) = nullptr;
+static void* s_call_arg = nullptr;
+static uint8_t s_call_state = CALL_IDLE;
+static SemaphoreHandle_t s_call_done = nullptr;     // binary: the call returned
+static SemaphoreHandle_t s_call_callers = nullptr;  // one caller at a time
+
+bool bd_net_call(void (*fn)(void*), void* arg, uint32_t startTimeoutMs) {
+  if (!s_net_task || !s_call_done || !s_call_callers) return false;
+  if (xTaskGetCurrentTaskHandle() == s_net_task) {
+    fn(arg);
+    return true;
+  }
+  xSemaphoreTake(s_call_callers, portMAX_DELAY);
+  portENTER_CRITICAL(&s_call_mux);
+  s_call_fn = fn;
+  s_call_arg = arg;
+  s_call_state = CALL_QUEUED;
+  portEXIT_CRITICAL(&s_call_mux);
+  xTaskNotifyGive(s_net_task);
+
+  bool ran = true;
+  if (xSemaphoreTake(s_call_done, pdMS_TO_TICKS(startTimeoutMs)) != pdTRUE) {
+    // Not answered in time: take it back unless it is running by now.
+    portENTER_CRITICAL(&s_call_mux);
+    const bool withdrawn = s_call_state == CALL_QUEUED;
+    if (withdrawn) s_call_state = CALL_IDLE;
+    portEXIT_CRITICAL(&s_call_mux);
+    if (withdrawn) {
+      ran = false;
+    } else {
+      xSemaphoreTake(s_call_done, portMAX_DELAY);
+    }
+  }
+  xSemaphoreGive(s_call_callers);
+  return ran;
+}
+
+// Net task, between its own jobs.
+static void run_handed_over_call() {
+  portENTER_CRITICAL(&s_call_mux);
+  const bool queued = s_call_state == CALL_QUEUED;
+  void (*fn)(void*) = s_call_fn;
+  void* arg = s_call_arg;
+  if (queued) s_call_state = CALL_RUNNING;
+  portEXIT_CRITICAL(&s_call_mux);
+  if (!queued) return;
+  fn(arg);
+  portENTER_CRITICAL(&s_call_mux);
+  s_call_state = CALL_IDLE;
+  portEXIT_CRITICAL(&s_call_mux);
+  xSemaphoreGive(s_call_done);
+}
+
 static void net_task(void*) {
   // Give the radio and the web server a moment before the first connect attempt
   // so a failing AP cannot delay the UI coming up.
   vTaskDelay(pdMS_TO_TICKS(500));
 
+  uint32_t lastTickMs = 0;
+  bool tickNow = true;
   for (;;) {
-    net_tick();
-    process_forward_queue();
-    bd_diag_tick();
-    ota_gs_preload_tick();
-    // Work arrives as a notification. The ceiling only paces the reconnect
-    // logic, so it is short while disconnected and relaxed once online.
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(bd_net_sta_connected() ? 5000 : 1000));
+    run_handed_over_call();
+
+    // The ceiling only paces the reconnect logic, so it is short while
+    // disconnected and relaxed once online.
+    const uint32_t ceilingMs = bd_net_sta_connected() ? 5000 : 1000;
+    if (tickNow || millis() - lastTickMs >= ceilingMs) {
+      lastTickMs = millis();
+      net_tick();
+      run_handed_over_call();
+      process_forward_queue();
+      run_handed_over_call();
+      bd_diag_tick();
+      run_handed_over_call();
+      ota_gs_preload_tick();
+      run_handed_over_call();
+    }
+
+    // The OGN uplink: connect, log in, read what the server sends, status
+    // beacon. Twice a second while it is on.
+    uint32_t waitMs = ceilingMs;
+    if (settings.sendAPRS && !otaUploadInProgress) {
+      aprs_lock();
+      aprs.run(bd_net_sta_connected());
+      aprs_unlock();
+      waitMs = 500;
+    }
+
+    // Work arrives as a notification.
+    const uint32_t sinceTickMs = millis() - lastTickMs;
+    const uint32_t untilTickMs = sinceTickMs < ceilingMs ? ceilingMs - sinceTickMs : 0;
+    tickNow = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(waitMs < untilTickMs ? waitMs : untilTickMs)) > 0;
   }
 }
 
@@ -976,8 +1057,11 @@ void bd_net_start() {
   // sleeps, so the web UI and the APRS connection survive light sleep.
   apply_driver_tuning();
 
+  s_call_done = xSemaphoreCreateBinary();
+  s_call_callers = xSemaphoreCreateMutex();
   // Runs the HTTP client paths: forward queue, internet check, update check,
-  // manifest JSON, web UI download and the firmware OTA itself.
-  xTaskCreate(net_task, "net", 8192, nullptr, 4, &s_net_task);
-  xTaskCreate(dns_task, "dns", 3072, nullptr, 3, nullptr);
+  // manifest JSON, web UI download, the firmware OTA itself and the calls
+  // other tasks hand over (bd_net_call).
+  xTaskCreate(net_task, "net", 9216, nullptr, 4, &s_net_task);
+  tcpip_callback(dns_start, nullptr);
 }

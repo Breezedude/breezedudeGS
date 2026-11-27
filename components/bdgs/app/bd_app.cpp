@@ -1,15 +1,17 @@
 // Boot sequence and task set-up.
 //
-// Replaces setup()/loop(): every subsystem gets a task that blocks, so the idle
-// task can drop the CPU into light sleep between LoRa packets.
+// Replaces setup()/loop(): four tasks that block, so the idle task can drop
+// the CPU into light sleep between LoRa packets. Few tasks on purpose: every
+// one needs a stack sized for its worst path, and that memory is the heap's.
 //
 //   radio  (prio 6)  DIO1 interrupt + FLARM/ADS-L window scheduler
 //   http   (prio 5)  esp_http_server, owns the websocket sockets
-//   net    (prio 4)  WiFi state machine, SNTP, outbound HTTP queue
-//   aprs   (prio 3)  OGN uplink
-//   dns    (prio 3)  captive portal responder
-//   power  (prio 2)  battery, sleep schedule, PM locks
-//   serial (prio 2)  provisioning handshake of the web installer
+//   net    (prio 4)  WiFi state machine, SNTP, every outbound connection
+//                    (HTTP queue, updates, diagnostics, OGN uplink)
+//   house  (prio 3)  user button, provisioning handshake of the web
+//                    installer, battery, sleep schedule, PM locks
+//
+// The captive portal DNS answers from the lwIP thread (bd_net.cpp).
 #include "bd_app.h"
 
 #include <ArduinoJson.h>
@@ -75,20 +77,6 @@ static void init_nvs() {
     err = nvs_flash_init();
   }
   ESP_ERROR_CHECK(err);
-}
-
-// --- APRS task --------------------------------------------------------------
-static void aprs_task(void*) {
-  for (;;) {
-    if (settings.sendAPRS && !otaUploadInProgress) {
-      aprs_lock();
-      aprs.run(bd_net_sta_connected());
-      aprs_unlock();
-      vTaskDelay(pdMS_TO_TICKS(500));
-    } else {
-      vTaskDelay(pdMS_TO_TICKS(2000));
-    }
-  }
 }
 
 // --- serial provisioning ----------------------------------------------------
@@ -173,8 +161,16 @@ static void handle_serial_line(const String& line) {
   Serial.setDebugOutput(true);
 }
 
-static void serial_task(void*) {
-  String buffer;
+// --- housekeeping task ------------------------------------------------------
+// Button, serial provisioning and power management in one task: none of them
+// is time critical and each alone would need a stack for its own worst path.
+// A long provisioning attempt (WiFi test connect) holds the other two back for
+// as long as it runs.
+static TaskHandle_t s_house_task = nullptr;
+
+static void house_task(void*) {
+  static char line[513];
+  size_t lineLen = 0;
 
   // Incoming serial data wakes the chip from light sleep, so the slow poll below
   // still reacts immediately instead of sitting out a full interval.
@@ -182,23 +178,30 @@ static void serial_task(void*) {
   esp_sleep_enable_uart_wakeup(UART_NUM_0);
 
   for (;;) {
+    bd_board_button_poll();
+
     while (Serial.available()) {
       char c = (char)Serial.read();
       if (c == '\n') {
-        String line = buffer;
-        buffer.clear();
-        line.trim();
-        handle_serial_line(line);
+        line[lineLen] = 0;
+        lineLen = 0;
+        String text = line;
+        text.trim();
+        handle_serial_line(text);
       } else if (c != '\r') {
-        if (buffer.length() < 512) buffer += c;
+        if (lineLen < sizeof(line) - 1) line[lineLen++] = c;
       }
     }
 
-    // Provisioning happens right after flashing, while the boot grace period
-    // keeps the station awake anyway; afterwards a slower poll is enough.
-    vTaskDelay(pdMS_TO_TICKS(millis() < (uint32_t)CONFIG_BDGS_SLEEP_HOLD_AFTER_BOOT_S * 1000UL
-                                 ? 100
-                                 : 2000));
+    bd_power_tick();
+
+    // A button press arrives as a notification. Provisioning happens right
+    // after flashing, while the boot grace period keeps the station awake
+    // anyway; afterwards a slower poll is enough.
+    ulTaskNotifyTake(pdTRUE,
+                     pdMS_TO_TICKS(millis() < (uint32_t)CONFIG_BDGS_SLEEP_HOLD_AFTER_BOOT_S * 1000UL
+                                       ? 100
+                                       : 2000));
   }
 }
 
@@ -223,6 +226,13 @@ static void report_rolled_back_update() {
   bd_diag_note_rollback(desc.version);
 }
 
+// Test builds: what each start step takes from the heap.
+#if CONFIG_HEAP_TASK_TRACKING
+#define HEAP_STEP(name) ESP_LOGI(TAG, "heap after %s: %u", name, (unsigned)esp_get_free_heap_size())
+#else
+#define HEAP_STEP(name)
+#endif
+
 void bd_app_start(void) {
   log_boot_banner();
   init_nvs();
@@ -230,6 +240,7 @@ void bd_app_start(void) {
   // firmware is moved into this firmware's layout here (reboots in between).
   bd_migrate_layout_if_needed();
   bd_board_init();
+  HEAP_STEP("board");
 
   ESP_LOGI(TAG, "press the user button now to reset the configuration");
   delay(1000);
@@ -249,8 +260,10 @@ void bd_app_start(void) {
   // On a deep-sleep wake with a depleted battery this goes straight back to
   // sleep instead of bringing up radio and WiFi.
   handleLowBatteryAtStartup();
+  HEAP_STEP("prefs, stats, diag, power init");
 
   bd_storage_mount();
+  HEAP_STEP("storage");
 
   store_lock();
   for (int i = 0; i < MAX_DEVICES; i++) {
@@ -264,9 +277,12 @@ void bd_app_start(void) {
   configureTimeZoneFromLocation();
 
   bd_net_start();
+  HEAP_STEP("net");
   bool web_ok = bd_web_start();
+  HEAP_STEP("web");
   report_rolled_back_update();
   bool radio_ok = bd_radio_start();
+  HEAP_STEP("radio");
   if (!radio_ok) {
     webconsole_print("No LoRa module detected - running as a WiFi-only station");
   }
@@ -274,22 +290,23 @@ void bd_app_start(void) {
   config_gs_begin();
   ota_gs_begin();
   update_aprs_settings();
+  HEAP_STEP("config, ota");
 
-  bd_power_start();
+  xTaskCreate(house_task, "house", 6144, nullptr, 3, &s_house_task);
+  HEAP_STEP("house task");
 
   // A press opens the on-demand AP window (auto-off mode) - the way back into a
   // sealed station whose WiFi credentials no longer work - and unlocks the web
   // interface for a browser that asked for it (forgotten password).
-  bd_board_button_start([]() {
-    bd_board_led_blink(300);
-    bd_auth_button_pressed();
-    bd_net_ap_activate("button");
-  });
+  bd_board_button_start(
+      []() {
+        bd_board_led_blink(300);
+        bd_auth_button_pressed();
+        bd_net_ap_activate("button");
+      },
+      s_house_task);
 
-  xTaskCreate(aprs_task, "aprs", 6144, nullptr, 3, nullptr);
-  xTaskCreate(serial_task, "serial", 5120, nullptr, 2, nullptr);
-
-  // The image is confirmed later by the power task, after it has run stably
+  // The image is confirmed later by the housekeeping task, after it has run stably
   // for CONFIG_BDGS_MARK_VALID_AFTER_S - a fresh update that crashes before
   // then is rolled back by the bootloader.
   (void)web_ok;

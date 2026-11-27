@@ -79,32 +79,34 @@ bool bd_board_button_pressed(void) {
 static TaskHandle_t s_button_task = nullptr;
 static bd_button_cb_t s_button_cb = nullptr;
 
+static volatile bool s_button_event = false;
+
 static void IRAM_ATTR button_isr(void*) {
   // Level triggered like the radio line (GPIO light-sleep wake accepts levels
   // only), so mask it until the press has been handled and released.
   gpio_intr_disable((gpio_num_t)BD_PIN_USER_BUTTON);
+  s_button_event = true;
   BaseType_t woken = pdFALSE;
   vTaskNotifyGiveFromISR(s_button_task, &woken);
   portYIELD_FROM_ISR(woken);
 }
 
-static void button_task(void*) {
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    vTaskDelay(pdMS_TO_TICKS(30));  // debounce
-    if (bd_board_button_pressed()) {
-      if (s_button_cb) s_button_cb();
-      while (bd_board_button_pressed()) vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    vTaskDelay(pdMS_TO_TICKS(30));  // release bounce
-    gpio_intr_enable((gpio_num_t)BD_PIN_USER_BUTTON);
+void bd_board_button_poll(void) {
+  if (!s_button_event) return;
+  vTaskDelay(pdMS_TO_TICKS(30));  // debounce
+  if (bd_board_button_pressed()) {
+    if (s_button_cb) s_button_cb();
+    while (bd_board_button_pressed()) vTaskDelay(pdMS_TO_TICKS(50));
   }
+  vTaskDelay(pdMS_TO_TICKS(30));  // release bounce
+  s_button_event = false;
+  gpio_intr_enable((gpio_num_t)BD_PIN_USER_BUTTON);
 }
 
-void bd_board_button_start(bd_button_cb_t on_press) {
-  if (BD_PIN_USER_BUTTON < 0 || s_button_task) return;
+void bd_board_button_start(bd_button_cb_t on_press, void* task) {
+  if (BD_PIN_USER_BUTTON < 0 || s_button_task || !task) return;
   s_button_cb = on_press;
-  xTaskCreate(button_task, "button", 3072, nullptr, 3, &s_button_task);
+  s_button_task = (TaskHandle_t)task;
 
   const gpio_num_t pin = (gpio_num_t)BD_PIN_USER_BUTTON;
   gpio_set_intr_type(pin, GPIO_INTR_LOW_LEVEL);

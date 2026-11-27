@@ -1,0 +1,247 @@
+{
+  "_about": "Read by scripts/check_stack.py, which explains the fields. Patterns are regular expressions matched against the symbol name, the readable name and the source file of a function.",
+  "reserve_percent": 20,
+  "context_bytes": 512,
+  "indirect_levels": 4,
+  "external_frame_default": 64,
+  "external_frames": {
+    "^_?v?s?n?f?printf$|^_?v?s?n?printf_r$|^_svfprintf_r$|^_vfprintf_r$": 1024,
+    "^s?scanf$|^vsscanf$|^strtod$|^strtof$|^atof$": 512,
+    "^qsort$": 256
+  },
+  "source_dirs": [
+    "components",
+    "main"
+  ],
+  "tasks": {
+    "radio": {},
+    "net": {},
+    "house": {},
+    "httpd": {
+      "entry": "httpd_thread",
+      "stack": "components/bdgs/web/bd_http.cpp:config\\.stack_size = (\\d+)"
+    },
+    "main": {
+      "entry": "main_task",
+      "stack": "CONFIG_ESP_MAIN_TASK_STACK_SIZE"
+    }
+  },
+  "stop_at": [
+    "^__assert_func$",
+    "^abort$",
+    "^panic_abort$",
+    "^esp_system_abort$",
+    "^_esp_error_check_failed",
+    "^__cxa_pure_virtual$",
+    "^_ZSt.*terminate",
+    "^__throw_|^_ZSt\\d+__throw",
+    "^esp_restart"
+  ],
+  "indirect": [
+    {
+      "in": "^esp_log|^log_|^esp_rom_printf|^ets_printf",
+      "reaches": [
+        "^vprintf$"
+      ]
+    },
+    {
+      "_": "bd_net_run(): the lambdas of the sensor update and settings code",
+      "in": "run_handed_over_call|^_Z11bd_net_call",
+      "reaches": [
+        "(?s)_FUN.*bdgs/ota/"
+      ]
+    },
+    {
+      "_": "the button callback set in bd_app_start()",
+      "in": "bd_board_button_poll",
+      "reaches": [
+        "(?s)bd_app_start.*_FUN"
+      ]
+    },
+    {
+      "_": "TimeLib sync provider",
+      "in": "TimeLib",
+      "reaches": [
+        "getNtpTime"
+      ]
+    },
+    {
+      "_": "JSON streamed to a sink",
+      "in": "BdJsonOut",
+      "reaches": [
+        "(?s)send_chunk.*bd_snapshot"
+      ]
+    },
+    {
+      "_": "Print and Stream are written through virtual write()/read()",
+      "in": "^_ZN5Print|^_ZN6Stream|HttpBodyStream|^_ZN4Aprs",
+      "reaches": [
+        "WiFiClient(Secure)?::(write|read|available|connect|stop|connected)\\(",
+        "HardwareSerial::(write|read|available)\\(",
+        "HttpBodyStream::read\\("
+      ]
+    },
+    {
+      "_": "RadioLib: the HAL",
+      "in": "jgromes__radiolib/src/hal/",
+      "reaches": []
+    },
+    {
+      "_": "RadioLib: Module talks to the HAL",
+      "in": "jgromes__radiolib/src/Module",
+      "reaches": [
+        "jgromes__radiolib/src/hal/"
+      ]
+    },
+    {
+      "_": "RadioLib: chip drivers call each other and Module virtually",
+      "in": "jgromes__radiolib/",
+      "reaches": [
+        "jgromes__radiolib/src/(modules|protocols)/",
+        "jgromes__radiolib/src/Module",
+        "jgromes__radiolib/src/hal/"
+      ]
+    },
+    {
+      "_": "our radio code calls the chip through PhysicalLayer",
+      "in": "bdgs/(radio|protocols)/|bdgs/ota/(ota_gs|config_gs)|enterDeepSleepForSeconds",
+      "reaches": [
+        "jgromes__radiolib/src/(modules|protocols)/",
+        "jgromes__radiolib/src/Module"
+      ]
+    },
+    {
+      "_": "everything else of ours: the ArduinoJson allocator, std containers",
+      "in": "components/(bdgs|compat)/|main/|ArduinoJson|/c\\+\\+/|^_ZNSt|^_ZSt|^_ZN11ArduinoJson",
+      "reaches": []
+    },
+    {
+      "_": "handing work to the web server does not run it",
+      "in": "cs_send_to_ctrl_sock|^httpd_queue_work$",
+      "reaches": []
+    },
+    {
+      "_": "web server: URI handlers and the websocket handshake hook",
+      "in": "^httpd_uri$|^httpd_req_new$",
+      "reaches": [
+        "\\(httpd_req_t\\*\\)$"
+      ]
+    },
+    {
+      "_": "web server: hook after the websocket handshake",
+      "in": "^httpd_ws_respond_server_handshake$",
+      "reaches": [
+        "ws_client_opened"
+      ]
+    },
+    {
+      "_": "web server: its loop runs queued work and, per socket with data, the request",
+      "in": "^httpd_thread$|^httpd_process_ctrl_msg$",
+      "reaches": [
+        "(?s)\\(void\\*\\)$.*bdgs/web/",
+        "^httpd_process_session$"
+      ]
+    },
+    {
+      "_": "web server: one function per open socket",
+      "in": "^httpd_sess_enum$",
+      "reaches": [
+        "^enum_function$"
+      ]
+    },
+    {
+      "_": "web server: socket hooks",
+      "in": "^httpd_sess_(delete|close|free_ctx|clear_ctx)",
+      "reaches": [
+        "on_socket_close"
+      ]
+    },
+    {
+      "_": "web server: request parser callbacks",
+      "in": "(?s)httpd_parse\\.c|http_parser",
+      "reaches": [
+        "(?s)^cb_.*httpd_parse"
+      ]
+    },
+    {
+      "_": "web server: send and receive hooks",
+      "in": "components/esp_http_server/",
+      "reaches": [
+        "^httpd_default_(send|recv)$"
+      ]
+    },
+    {
+      "in": "components/(esp_http_client|tcp_transport)/",
+      "reaches": [
+        "components/tcp_transport/"
+      ]
+    },
+    {
+      "_": "memset through a volatile pointer",
+      "in": "^mbedtls_platform_zeroize$|^mbedtls_zeroize",
+      "reaches": []
+    },
+    {
+      "in": "components/esp-tls/",
+      "reaches": [
+        "^esp_mbedtls_",
+        "^mbedtls_net_(send|recv)"
+      ]
+    },
+    {
+      "in": "components/mbedtls/port/",
+      "reaches": []
+    },
+    {
+      "in": "components/mbedtls/",
+      "reaches": [
+        "_wrap$",
+        "^mbedtls_ctr_drbg_random",
+        "^mbedtls_entropy_func$",
+        "^mbedtls_hardware_poll$",
+        "^mbedtls_net_(send|recv)",
+        "^esp_aes",
+        "^esp_sha",
+        "^esp_mpi",
+        "^esp_mbedtls_mem_",
+        "^esp_crt_verify",
+        "^mbedtls_ssl_(tls_prf|calc_verify|calc_finished|update_checksum)",
+        "^ssl_(tls_prf|calc|update)",
+        "^tls_prf_"
+      ]
+    },
+    {
+      "in": "littlefs",
+      "reaches": [
+        "^littlefs_esp_part_"
+      ]
+    },
+    {
+      "in": "components/nvs_flash/",
+      "reaches": []
+    },
+    {
+      "in": "components/(vfs|newlib|esp_libc)/",
+      "reaches": [
+        "^vfs_littlefs_",
+        "^uart_(read|write|open|close|fstat)$",
+        "^usb_serial_jtag_(read|write)$",
+        "^console_(read|write)"
+      ]
+    },
+    {
+      "_": "the rest of ESP-IDF: driver and system callbacks, not counted",
+      "in": "esp-idf/components/",
+      "reaches": []
+    }
+  ],
+  "not_reached": {
+    "_": "Linked, but not called with this configuration. Paths through them are not counted.",
+    "functions": {
+      "^_ZN6SX126x17buildLRFHSSPacket": "LR-FHSS is never selected",
+      "^mbedtls_pk_parse_key|^set_pki_context$": "no TLS client certificate is configured",
+      "^mbedtls_rsa_(private|rsaes_|pkcs1_decrypt|rsassa_pss_sign|pkcs1_sign)|^rsa_(decrypt|sign)_wrap": "a TLS client without a key of its own never decrypts or signs with RSA",
+      "^mbedtls_ssl_handshake_server_step$": "no TLS server"
+    }
+  }
+}

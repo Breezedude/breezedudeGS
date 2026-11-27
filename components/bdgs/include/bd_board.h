@@ -30,12 +30,16 @@ void bd_board_led(bool on);
 void bd_board_led_blink(uint32_t on_ms);
 bool bd_board_button_pressed(void);
 
-// Calls `on_press` (from a task, not the ISR) each time the user button is
-// pressed at runtime. The button is a light-sleep wake source, so a press is
-// seen immediately even while the station sleeps. The boot-time "hold to reset
-// the configuration" check is separate and runs before this is started.
+// The user button at runtime. A press wakes the station from light sleep and
+// notifies `task` (a TaskHandle_t), which then calls bd_board_button_poll();
+// that debounces, calls `on_press` and waits for the release. The boot-time
+// "hold to reset the configuration" check is separate and runs before this is
+// started.
 typedef void (*bd_button_cb_t)(void);
-void bd_board_button_start(bd_button_cb_t on_press);
+void bd_board_button_start(bd_button_cb_t on_press, void* task);
+// In the task given above, after every wake-up. Returns at once when the
+// button was not pressed.
+void bd_board_button_poll(void);
 
 // 16 bit station id derived from the efuse MAC, same value the Arduino build
 // used for the FANET address and the AP SSID suffix.

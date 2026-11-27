@@ -19,6 +19,9 @@
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
+#if CONFIG_HEAP_TASK_TRACKING
+#include "esp_heap_task_info.h"
+#endif
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
@@ -560,6 +563,37 @@ void bd_ws_handle_command(int fd, const char* data, size_t len) {
   else if (strcmp(cmd, "status") == 0) {
     bd_ws_request_status(fd);
   }
+
+#if CONFIG_HEAP_TASK_TRACKING
+  // Test builds only: heap per task, current and peak since boot, to find what
+  // drives the free heap towards zero ({"cmd":"heap"}).
+  else if (strcmp(cmd, "heap") == 0) {
+    static task_stat_t tasks[24];
+    static heap_stat_t heaps[24 * 4];
+    heap_all_tasks_stat_t all = {};
+    all.task_count = 24;
+    all.stat_arr = tasks;
+    all.heap_count = 24 * 4;
+    all.heap_stat_start = heaps;
+    all.alloc_count = 0;
+    all.alloc_stat_start = nullptr;
+    JsonDocument resp;
+    if (heap_caps_get_all_task_stat(&all) == ESP_OK) {
+      JsonArray arr = resp["heap_tasks"].to<JsonArray>();
+      for (size_t i = 0; i < all.task_count; i++) {
+        JsonObject o = arr.add<JsonObject>();
+        o["name"] = tasks[i].name;
+        o["alive"] = tasks[i].is_alive;
+        o["cur"] = (uint32_t)tasks[i].overall_current_usage;
+        o["peak"] = (uint32_t)tasks[i].overall_peak_usage;
+      }
+    }
+    resp["free"] = (uint32_t)esp_get_free_heap_size();
+    resp["min"] = (uint32_t)esp_get_minimum_free_heap_size();
+    resp["block"] = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    reply(fd, resp);
+  }
+#endif
 
   // All settings, WiFi included, in one message.
   else if (strcmp(cmd, "config") == 0) {
