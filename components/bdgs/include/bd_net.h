@@ -66,9 +66,12 @@ void bd_net_ap_activate(const char* reason);
 // Re-runs the AP/STA policy, e.g. after the WiFi settings changed.
 void bd_net_reevaluate();
 
-// Turns WiFi power save off for the duration of a large transfer (firmware or
-// web UI download, upload). With modem sleep the AP buffers every frame until
-// the station's next wake-up, which cut OTA throughput to ~12 KB/s.
+// Relaxes WiFi power save for the duration of a transfer (firmware or web UI
+// download, upload, a call handed to the net task): the station then wakes
+// for every beacon instead of every third, and light sleep is held off. With
+// the idle setting the AP buffers every frame until the station's next
+// wake-up, which cut OTA throughput to ~12 KB/s. Not switched off entirely,
+// see apply_power_save() in bd_net.cpp.
 // Reference counted; every true needs a matching false.
 void bd_net_bulk_transfer(bool active);
 

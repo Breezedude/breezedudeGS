@@ -873,6 +873,7 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
   // with the chunk count; the last chunk may be a short one.
   uint32_t sent = std::min<uint32_t>((uint32_t)startSeq * manifest.chunkSize, manifest.imageSize);
   uint8_t lastProgress = 0;
+  uint32_t lastAckMs = 0;
 
   while(sent < manifest.imageSize) {
     const size_t want = min((size_t)manifest.chunkSize, (size_t)(manifest.imageSize - sent));
@@ -895,17 +896,27 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
     int8_t deviceSnr = 0;
     int8_t deviceRssi = 0;
     float snr = -20.0f; // fallback if no ACK SNR was observed for this chunk
+    // Where a chunk's time goes, for the verbose log: preparing it since the
+    // last ACK, sending it, waiting for the ACK.
+    const uint32_t prepMs = lastAckMs ? millis() - lastAckMs : 0;
+    uint32_t txMs = 0;
+    uint32_t ackMs = 0;
     for(uint8_t attempt = 0; attempt < OTA_GS_CHUNK_MAX_ATTEMPTS && !accepted; ++attempt) {
       if(attempt > 0u) {
         delay((uint32_t)OTA_GS_RETRY_BACKOFF_MS * attempt);
       }
 
+      const uint32_t txStartMs = millis();
       if(!transmitPacket((const uint8_t*)&pkt, sizeof(ota_pkt_prefix_t) + 4u + got)) {
         continue;
       }
+      const uint32_t txEndMs = millis();
+      txMs = txEndMs - txStartMs;
 
       OtaAckInfo ackInfo;
       if(waitForAck(ann.nonce, ackInfo, OTA_GS_ACK_TIMEOUT_MS)) {
+        ackMs = millis() - txEndMs;
+        lastAckMs = millis() | 1u;
         snr = radio_phy->getSNR();
         if(ackInfo.status == OTA_STATE_RX && ackInfo.nextSeq >= (uint16_t)(seq + 1u)) {
           accepted = true;
@@ -954,7 +965,8 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
     ota_progress_chunk(seq, retries, snr, ackResendCount, deviceSnr, deviceRssi, proactiveAckResendCount);
     ota_status_v(String("OTA: chunk seq ") + seq + " ok, retries=" + retries + " snr=" + String(snr, 1) +
                   " ackResends=" + ackResendCount + " (proactive=" + proactiveAckResendCount + ")" +
-                  " deviceSnr=" + deviceSnr + "dB deviceRssi=" + deviceRssi + "dBm");
+                  " deviceSnr=" + deviceSnr + "dB deviceRssi=" + deviceRssi + "dBm" +
+                  " prep=" + prepMs + "ms tx=" + txMs + "ms ack=" + ackMs + "ms");
     sent += got;
     seq++;
 

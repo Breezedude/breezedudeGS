@@ -567,6 +567,19 @@ void bd_ws_handle_command(int fd, const char* data, size_t len) {
 #if CONFIG_HEAP_TASK_TRACKING
   // Test builds only: heap per task, current and peak since boot, to find what
   // drives the free heap towards zero ({"cmd":"heap"}).
+  // Test builds only: WiFi power save off (1) or back on (0), to measure the
+  // link in that state ({"cmd":"ps_test","off":1}).
+  else if (strcmp(cmd, "ps_test") == 0) {
+    static bool held = false;
+    const bool off = (doc["off"] | 0) != 0;
+    if (off != held) {
+      held = off;
+      bd_net_bulk_transfer(off);
+    }
+    JsonDocument resp;
+    resp["ps_test"] = held;
+    reply(fd, resp);
+  }
   else if (strcmp(cmd, "heap") == 0) {
     static task_stat_t tasks[24];
     static heap_stat_t heaps[24 * 4];

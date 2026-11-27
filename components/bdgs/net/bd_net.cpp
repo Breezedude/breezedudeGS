@@ -96,9 +96,37 @@ static wifi_ps_type_t idle_power_save() {
   return (s_weak_link && !settings.batteryPowered) ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM;
 }
 
+// Set while an NTP request is out, see ntp_request().
+static volatile bool s_ntp_exact = false;
+
+// The one place the power save mode is chosen.
+//
+// Transfers (bd_net_bulk_transfer) wake for every beacon instead of every
+// third: WIFI_PS_MIN_MODEM. They used to switch power save off, and that
+// sometimes left the station connected but cut off - nothing arrived, outgoing
+// connections timed out, and the access point dropped it after a while for
+// not acknowledging (reason 34). Seen on 2026-11-27 with ESP-IDF 5.5.6 on a
+// weak link, about once in fifteen switches, lasting until power save came
+// back on or up to two minutes. In a power save mode the station fetches what
+// the access point holds for it at every beacon, so the two cannot disagree
+// about who is listening.
+//
+// Only an NTP request still runs without power save, for the few seconds until
+// its answer: the delay of a beacon interval would go straight into the clock.
+// A request that hits the failure above times out and is repeated.
+static void apply_power_save() {
+  wifi_ps_type_t mode = idle_power_save();
+  if (s_ntp_exact) {
+    mode = WIFI_PS_NONE;
+  } else if (s_bulk_transfers > 0) {
+    mode = WIFI_PS_MIN_MODEM;
+  }
+  esp_wifi_set_ps(mode);
+}
+
 // Settings the driver forgets on esp_wifi_stop().
 static void apply_driver_tuning() {
-  esp_wifi_set_ps(s_bulk_transfers > 0 ? WIFI_PS_NONE : idle_power_save());
+  apply_power_save();
   esp_wifi_set_inactive_time(WIFI_IF_STA, WIFI_BEACON_TIMEOUT_S);
   // Connect scans: stay longer on each channel than the default 120 ms, a weak
   // AP is otherwise missed in most passes and the attempt ends as "no AP found".
@@ -188,11 +216,19 @@ static bool forward_queue_pop(ForwardQueueItem* out) {
   return found;
 }
 
+static void run_handed_over_call();
+
 static void process_forward_queue() {
   if (!bd_net_sta_connected()) return;
 
   ForwardQueueItem item;
-  while (forward_queue_pop(&item)) {
+  for (;;) {
+    // A sensor sends its packets in a burst, and the last of them can be the
+    // update announcement it then waits 15 s for an answer to: the check for
+    // it must not queue up behind the uploads of the packets before it. The
+    // uploads continue once the sensor update is over.
+    run_handed_over_call();
+    if (ota_gs_busy() || !forward_queue_pop(&item)) break;
     HTTPClient http;
     http.setTimeout(HTTPTIMEOUT);
     http.begin(item.url);
@@ -367,7 +403,8 @@ static void on_sntp_sync(struct timeval* tv) {
 // Power save off, then a request right away; ntp_tick() switches it back.
 static void ntp_request(bool restart) {
   if (s_ntp_pending) return;
-  bd_net_bulk_transfer(true);
+  s_ntp_exact = true;
+  apply_power_save();
   s_ntp_pending = true;
   s_ntp_answered = false;
   s_ntp_request_ms = millis();
@@ -381,7 +418,8 @@ static void ntp_tick() {
   if (s_ntp_pending) {
     if (s_ntp_answered || millis() - s_ntp_request_ms >= SNTP_ANSWER_TIMEOUT_MS) {
       s_ntp_pending = false;
-      bd_net_bulk_transfer(false);
+      s_ntp_exact = false;
+      apply_power_save();
     }
     return;
   }
@@ -410,7 +448,8 @@ static void start_sntp() {
     ESP_LOGI(TAG, "SNTP started against %s", ntpServer);
   } else {
     s_ntp_pending = false;
-    bd_net_bulk_transfer(false);
+    s_ntp_exact = false;
+    apply_power_save();
   }
 }
 
@@ -775,11 +814,22 @@ void bd_net_reevaluate() {
 }
 
 void bd_net_bulk_transfer(bool active) {
+  static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+  // Called from the net, radio and web server tasks.
+  bool changed = false;
+  portENTER_CRITICAL(&mux);
   if (active) {
-    if (s_bulk_transfers++ == 0) esp_wifi_set_ps(WIFI_PS_NONE);
-  } else if (s_bulk_transfers > 0 && --s_bulk_transfers == 0) {
-    esp_wifi_set_ps(idle_power_save());
+    changed = s_bulk_transfers++ == 0;
+  } else if (s_bulk_transfers > 0) {
+    changed = --s_bulk_transfers == 0;
   }
+  portEXIT_CRITICAL(&mux);
+  if (!changed) return;
+  // No light sleep during a transfer either: the wake-up latency adds to
+  // every exchange.
+  if (active) bd_power_hold_awake(true);
+  apply_power_save();
+  if (!active) bd_power_hold_awake(false);
 }
 
 // Stop and start the driver: clears whatever state a failed association left
@@ -839,7 +889,7 @@ static void track_link_quality() {
   const bool weak = s_weak_link ? rssi < WIFI_GOOD_RSSI : rssi <= WIFI_WEAK_RSSI;
   if (weak == s_weak_link) return;
   s_weak_link = weak;
-  if (s_bulk_transfers == 0) esp_wifi_set_ps(idle_power_save());
+  apply_power_save();
   ESP_LOGI(TAG, "WiFi link %s (%d dBm)", weak ? "weak" : "good", rssi);
 }
 
@@ -916,8 +966,12 @@ static void net_tick() {
     s_offline_since_ms = 0;
     track_link_quality();
     ntp_tick();
-    update_internet_status();
-    bd_fwupdate_check(false);
+    // Both are HTTP requests of seconds; a running sensor update needs the
+    // net task for its own calls and gets it first.
+    if (!ota_gs_busy()) {
+      update_internet_status();
+      bd_fwupdate_check(false);
+    }
   }
 }
 
@@ -937,6 +991,11 @@ bool bd_net_call(void (*fn)(void*), void* arg, uint32_t startTimeoutMs) {
     return true;
   }
   xSemaphoreTake(s_call_callers, portMAX_DELAY);
+  // These calls are waited for with the radio not receiving: wake for every
+  // beacon while one is queued or running, the idle setting costs up to a
+  // second per exchange. It also speeds up an upload the net task may be in
+  // the middle of.
+  bd_net_bulk_transfer(true);
   portENTER_CRITICAL(&s_call_mux);
   s_call_fn = fn;
   s_call_arg = arg;
@@ -957,6 +1016,7 @@ bool bd_net_call(void (*fn)(void*), void* arg, uint32_t startTimeoutMs) {
       xSemaphoreTake(s_call_done, portMAX_DELAY);
     }
   }
+  bd_net_bulk_transfer(false);
   xSemaphoreGive(s_call_callers);
   return ran;
 }
@@ -996,7 +1056,9 @@ static void net_task(void*) {
       run_handed_over_call();
       process_forward_queue();
       run_handed_over_call();
-      bd_diag_tick();
+      // A report (TLS, seconds) would hold up the next call of a running
+      // sensor update; it is due again at the next tick.
+      if (!ota_gs_busy()) bd_diag_tick();
       run_handed_over_call();
       ota_gs_preload_tick();
       run_handed_over_call();
