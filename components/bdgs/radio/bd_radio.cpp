@@ -265,6 +265,15 @@ void configure_lora_radio(bool fastMode) {
   radio_phy->standby();
   radio_phy->setFrequency(FANET_FREQ_HZ);
 
+  // During a sensor update the oscillator keeps running between sending and
+  // receiving. From RC standby the chip first starts the TCXO again (5 ms)
+  // when it is told to receive, and the sensor's ACK - 6 symbols of preamble,
+  // 1.5 ms at 500 kHz - has begun by then: the station only caught the
+  // sensor's repeat of it a second later, on every chunk. Normal reception
+  // keeps RC standby, it is what lets the chip idle at microamps.
+  if (lora_module == RADIO_MODULE_SX1262) radio_sx1262.setStandbyXOSC(fastMode);
+  if (lora_module == RADIO_MODULE_LLCC68) radio_llcc68.setStandbyXOSC(fastMode);
+
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
       radio_sx1276.setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);

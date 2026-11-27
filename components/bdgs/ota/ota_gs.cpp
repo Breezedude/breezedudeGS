@@ -22,6 +22,7 @@
 #include "bd_power.h"
 #include "bd_state.h"
 #include "bd_web.h"
+#include "esp_timer.h"
 #include "freertos/semphr.h"
 
 // ESP-IDF port: receivedFlag is no longer a plain bool. The DIO1 line doubles
@@ -575,14 +576,20 @@ static void fillPrefix(ota_pkt_prefix_t& prefix, uint8_t op) {
   prefix.op = op;
 }
 
+// How long the last packet took until the receiver was on again after it, for
+// the verbose log: that gap decides whether the sensor's ACK is caught.
+static uint32_t s_last_rx_start_us = 0;
+
 static bool transmitPacket(const uint8_t* data, size_t len) {
   int state = radio_phy->transmit((uint8_t*)data, len);
   if(state != RADIOLIB_ERR_NONE) {
     ota_status(String("OTA: radio TX failed: ") + state);
     return false;
   }
+  const int64_t sentUs = esp_timer_get_time();
   receivedFlag = false;
   radio_phy->startReceive();
+  s_last_rx_start_us = (uint32_t)(esp_timer_get_time() - sentUs);
   return true;
 }
 
@@ -966,7 +973,7 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
     ota_status_v(String("OTA: chunk seq ") + seq + " ok, retries=" + retries + " snr=" + String(snr, 1) +
                   " ackResends=" + ackResendCount + " (proactive=" + proactiveAckResendCount + ")" +
                   " deviceSnr=" + deviceSnr + "dB deviceRssi=" + deviceRssi + "dBm" +
-                  " prep=" + prepMs + "ms tx=" + txMs + "ms ack=" + ackMs + "ms");
+                  " prep=" + prepMs + "ms tx=" + txMs + "ms rxOn=" + s_last_rx_start_us + "us ack=" + ackMs + "ms");
     sent += got;
     seq++;
 
