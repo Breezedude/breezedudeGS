@@ -60,7 +60,13 @@ CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
 CONFIG_ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME=8
 CONFIG_ESP_WIFI_SLP_DEFAULT_MAX_ACTIVE_TIME=10
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
+# Receive buffers are a count, not memory: each is as large as its frame and
+# stays allocated until the socket's owner has read it. With 8 the station
+# went deaf whenever the web server was busy (an upload) and a few small
+# frames for its other connections waited unread - no buffer was left for
+# anything, including the upload itself and answers to outgoing connections
+# (2026-11-27). What received data can take is bounded by the TCP window below.
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_ESP_WIFI_TX_BUFFER_TYPE=1
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
 
@@ -88,7 +94,8 @@ CONFIG_LWIP_SO_RCVBUF=y
 # out-of-order segments, fewer WiFi buffers (see the WiFi lines above).
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=4320
 CONFIG_LWIP_TCP_QUEUE_OOSEQ=n
-CONFIG_LWIP_TCP_WND_DEFAULT=5760
+# Receive window 2 segments: an unread socket holds at most this much.
+CONFIG_LWIP_TCP_WND_DEFAULT=2880
 
 # --- HTTP client / TLS for self-update ------------------------------------
 # The update backend serves plain HTTP. esp_https_ota refuses that unless this

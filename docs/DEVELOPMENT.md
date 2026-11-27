@@ -142,8 +142,12 @@ Rules that keep the numbers small and bounded:
 - **Code in flash.** FreeRTOS, heap, ring buffer and SPI master code is placed
   in flash (`sdkconfig.defaults`, "Code out of RAM"): 27 kB of heap. WiFi
   keeps only its light-sleep path in RAM.
-- **Bounded buffers.** WiFi dynamic buffers 8 + 8, TCP send buffer 3
-  segments, five web server sockets, an 8 kB ring for live data.
+- **Bounded buffers.** TCP send buffer 3 segments, receive window 2, eight
+  WiFi transmit buffers, five web server sockets, an 8 kB ring for live data.
+  WiFi *receive* buffers are a count, not memory (each is as large as its
+  frame and stays allocated until its socket is read): 32. With 8 the station
+  went deaf whenever the web server was busy with an upload and a few frames
+  for its other connections waited unread.
 - **Ask before a big allocation.** A TLS connection starts only with enough
   heap free in one piece (`kTlsMinFree`, `kTlsMinBlock` in `bd_diag.cpp`) and
   is tried again later otherwise.

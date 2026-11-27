@@ -7,8 +7,9 @@ possible; adding up what each part can take at most is:
 
     heap the chip has left after the program's own data and code in RAM
   - what start-up takes for good (task stacks, WiFi, lwIP, drivers)
-  - the most the network can hold at once (WiFi frames in both directions,
-    a full TCP send buffer on every socket)
+  - the most the network can hold at once (received data up to a full TCP
+    window on every socket, WiFi frames being sent, a full TCP send buffer
+    on every socket)
   = what is left for the firmware's own allocations
 
 The build fails when that is less than the reserve in memory_budget.json.
@@ -112,12 +113,19 @@ def main():
     startup = sum(stacks.values()) + static_rx + spec['startup_other_bytes']
     after_start = heap - startup
 
-    wifi_rx = cfg('CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM') * frame
     wifi_tx = cfg('CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM') * frame
     rel, pattern = budget['server_sockets'].split(':', 1)
     m = re.search(pattern, open(os.path.join(project, rel), encoding='utf-8', errors='replace').read())
     sockets = (int(m.group(1)) if m else 0) + budget['client_sockets']
     tcp = sockets * cfg('CONFIG_LWIP_TCP_SND_BUF_DEFAULT')
+    # A receive buffer is as large as its frame and is held until the socket's
+    # owner reads it. So received data is bounded twice: by the number of
+    # buffers, and by what the sockets accept - a full TCP window each, plus
+    # the bookkeeping of the frames queued on it.
+    by_count = cfg('CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM') * frame
+    by_window = sockets * (cfg('CONFIG_LWIP_TCP_WND_DEFAULT') +
+                           cfg('CONFIG_LWIP_TCP_RECVMBOX_SIZE') * budget['rx_frame_overhead_bytes'])
+    wifi_rx = min(by_count, by_window)
     left = after_start - wifi_rx - wifi_tx - tcp
     reserve = budget['reserve_bytes']
 
@@ -130,7 +138,7 @@ def main():
     row('WiFi static receive buffers', static_rx, '-')
     row('rest of start-up (measured, see the budget file)', spec['startup_other_bytes'], '-')
     row('free after start', after_start, '=')
-    row('WiFi frames being received, at most', wifi_rx, '-')
+    row('received data waiting in %d sockets, at most' % sockets, wifi_rx, '-')
     row('WiFi frames being sent, at most', wifi_tx, '-')
     row('TCP send buffers, %d sockets' % sockets, tcp, '-')
     row('left with the network at its limit', left, '=')

@@ -26,5 +26,11 @@ void handleLowBatteryAtStartup();
 // upload, LoRa OTA session). Reference counted.
 void bd_power_hold_awake(bool hold);
 
+// Keeps the CPU at its full clock. Without a lock the clock follows what the
+// drivers ask for: 160 MHz while WiFi is awake, 40 MHz while it sleeps, and
+// code then takes four times as long. Not reference counted; one user, the
+// sensor update, whose timing against the sensor is a matter of milliseconds.
+void bd_power_full_speed(bool on);
+
 // Human readable reason the station is (not) sleeping, for the web UI.
 String bd_power_state_text();

@@ -12,6 +12,7 @@
 #include "bd_power.h"
 #include "bd_state.h"
 #include "bd_web.h"
+#include "esp_debug_helpers.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -238,6 +239,14 @@ static void process_forward_queue() {
     int code = http.POST(item.payload);
     if (code <= 0) {
       ESP_LOGW(TAG, "forward POST failed: %d", code);
+#if CONFIG_HEAP_TASK_TRACKING
+      // Test builds: where every task is while the network stands still.
+      static uint32_t lastDumpMs = 0;
+      if (lastDumpMs == 0 || millis() - lastDumpMs > 60000) {
+        lastDumpMs = millis() | 1;
+        esp_backtrace_print_all_tasks(32);
+      }
+#endif
     } else {
       ESP_LOGD(TAG, "forward POST -> %d", code);
     }
@@ -1062,6 +1071,16 @@ static void net_task(void*) {
       run_handed_over_call();
       ota_gs_preload_tick();
       run_handed_over_call();
+    }
+
+    // While someone has the web UI open, wake for every beacon and stay out of
+    // light sleep, like during a transfer: with the idle setting an answer can
+    // take over a second and live data arrives in bursts.
+    static bool uiOpen = false;
+    const bool uiNow = bd_ws_out_stats().clients > 0;
+    if (uiNow != uiOpen) {
+      uiOpen = uiNow;
+      bd_net_bulk_transfer(uiNow);
     }
 
     // The OGN uplink: connect, log in, read what the server sends, status

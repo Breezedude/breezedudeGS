@@ -2,6 +2,7 @@
   "_about": "Read by scripts/check_memory.py, which explains the fields.",
   "reserve_bytes": 16384,
   "wifi_frame_bytes": 1700,
+  "rx_frame_overhead_bytes": 96,
   "client_sockets": 2,
   "server_sockets": "components/bdgs/web/bd_http.cpp:config\\.max_open_sockets = (\\d+)",
   "other_stacks": {

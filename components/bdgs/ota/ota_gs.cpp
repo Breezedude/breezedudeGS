@@ -22,6 +22,7 @@
 #include "bd_power.h"
 #include "bd_state.h"
 #include "bd_web.h"
+#include "esp_debug_helpers.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 
@@ -466,6 +467,14 @@ static bool queryBackend(const OtaAnnouncement& ann, OtaManifest& manifest, Stri
 
   if(code != HTTP_CODE_OK) {
     ota_status(String("OTA: backend HTTP error ") + code);
+#if CONFIG_HEAP_TASK_TRACKING
+    // Test builds: when the check got no connection, where every task is.
+    // The whole network was seen to stand still from the moment a sensor
+    // announced itself.
+    if(code <= 0) {
+      esp_backtrace_print_all_tasks(32);
+    }
+#endif
     if(code > 0) {
       error = String("HTTP ") + code;
     }
@@ -551,6 +560,11 @@ static bool queryBackend(const OtaAnnouncement& ann, OtaManifest& manifest, Stri
 }
 
 static void applyRadioMode(bool fastMode) {
+  // Full CPU clock for the transfer: the sensor sends its ACK 8 ms after a
+  // chunk, and at the 40 MHz the clock drops to while WiFi sleeps, turning the
+  // receiver on took 6-10 ms instead of 2.3 ms - the ACK was missed and only
+  // its repeat a second later was caught, on about every 15th chunk.
+  bd_power_full_speed(fastMode);
   configure_lora_radio(fastMode);
 }
 
@@ -944,7 +958,8 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
           ota_progress_chunk(seq, OTA_GS_STAT_RETRY_ABORT, snr, 0, 0, 0, 0);
           return false;
         } else {
-          ota_status_v(String("OTA: ack mismatch seq ") + seq + " status=0x" + String(ackInfo.status, HEX) + " next=" + ackInfo.nextSeq);
+          ota_status_v(String("OTA: ack mismatch seq ") + seq + " status=0x" + String(ackInfo.status, HEX) + " next=" + ackInfo.nextSeq +
+                       " after " + (millis() - txEndMs) + "ms resends=" + ackInfo.ackResendCount + " proactive=" + ackInfo.proactiveAckResendCount);
         }
       } else {
         ota_status_v(String("OTA: ack timeout seq ") + seq + " try=" + (attempt + 1u) + " t=" + String((millis() - transferStartMs) / 1000.0f, 2) + "s");

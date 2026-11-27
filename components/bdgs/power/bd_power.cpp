@@ -38,6 +38,7 @@ static bool s_measurement_settled = false;
 static uint32_t s_last_sleep_check_ms = 0;
 
 static esp_pm_lock_handle_t s_no_sleep_lock = nullptr;
+static esp_pm_lock_handle_t s_full_speed_lock = nullptr;
 static int s_hold_count = 0;
 static bool s_boot_hold_active = false;
 
@@ -310,6 +311,17 @@ void bd_power_hold_awake(bool hold) {
   }
 }
 
+void bd_power_full_speed(bool on) {
+  static bool held = false;
+  if (!s_full_speed_lock || on == held) return;
+  held = on;
+  if (on) {
+    esp_pm_lock_acquire(s_full_speed_lock);
+  } else {
+    esp_pm_lock_release(s_full_speed_lock);
+  }
+}
+
 String bd_power_state_text() {
 #if CONFIG_BDGS_LIGHT_SLEEP
   if (serial_usb_host_connected()) return "awake (USB console attached)";
@@ -340,6 +352,9 @@ void bd_power_init() {
     ESP_LOGI(TAG, "DFS %d-%d MHz with automatic light sleep", pm.min_freq_mhz, pm.max_freq_mhz);
   }
 
+  if (esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "bdgs_fast", &s_full_speed_lock) != ESP_OK) {
+    s_full_speed_lock = nullptr;
+  }
   if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "bdgs_hold", &s_no_sleep_lock) != ESP_OK) {
     s_no_sleep_lock = nullptr;
   }
