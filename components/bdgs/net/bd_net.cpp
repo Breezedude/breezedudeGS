@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "ota_gs.h"
@@ -304,15 +306,59 @@ void bd_net_request_ap_restart() {
 }
 
 // --- SNTP -------------------------------------------------------------------
+// The FLARM/ADS-L windows need the UTC second to some tens of milliseconds.
+// NTP over WiFi gets that, but between syncs the clock runs on its own - in
+// light sleep on the internal RC oscillator (no 32 kHz crystal on these
+// boards), which can be off by tens to hundreds of ppm. Once an hour that
+// could add up to more than the 60 ms guard of the windows, so it syncs every
+// five minutes and records how far each sync had to move the clock.
+#define SNTP_INTERVAL_MS (5UL * 60UL * 1000UL)
+
+static volatile int64_t s_ntp_prev_us = 0;       // NTP time at the previous sync, us
+static volatile int64_t s_ntp_prev_mono_us = 0;  // esp_timer_get_time() then
+static BdNtpStats s_ntp = {};
+static portMUX_TYPE s_ntp_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// Called right after the new time is set. esp_timer_get_time() is not touched
+// by setting the clock, so the previous sync plus the timer's progress is the
+// time the clock showed just before; the difference is what this sync changed.
+static void on_sntp_sync(struct timeval* tv) {
+  const int64_t mono = esp_timer_get_time();
+  const int64_t ntp = (int64_t)tv->tv_sec * 1000000LL + tv->tv_usec;
+  portENTER_CRITICAL(&s_ntp_mux);
+  if (s_ntp_prev_us) {
+    const int64_t elapsed = mono - s_ntp_prev_mono_us;
+    const int64_t correction = ntp - (s_ntp_prev_us + elapsed);
+    s_ntp.lastCorrectionMs = (int32_t)(correction / 1000);
+    s_ntp.lastIntervalS = (uint32_t)(elapsed / 1000000);
+    s_ntp.lastDriftPpm = elapsed > 0 ? (int32_t)(correction * 1000000LL / elapsed) : 0;
+    const int32_t absMs = s_ntp.lastCorrectionMs < 0 ? -s_ntp.lastCorrectionMs : s_ntp.lastCorrectionMs;
+    if (absMs > s_ntp.maxCorrectionMs) s_ntp.maxCorrectionMs = absMs;
+    s_ntp.measured++;
+  }
+  s_ntp_prev_us = ntp;
+  s_ntp_prev_mono_us = mono;
+  s_ntp.syncs++;
+  s_ntp.lastSync = (uint32_t)tv->tv_sec;
+  portEXIT_CRITICAL(&s_ntp_mux);
+}
+
+void bd_net_ntp_stats(BdNtpStats* out) {
+  if (!out) return;
+  portENTER_CRITICAL(&s_ntp_mux);
+  *out = s_ntp;
+  portEXIT_CRITICAL(&s_ntp_mux);
+  out->intervalS = SNTP_INTERVAL_MS / 1000;
+}
+
 static void start_sntp() {
   if (s_sntp_started) return;
   esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntpServer);
   config.start = true;
   config.server_from_dhcp = false;
-  // One resync per hour is plenty: the FLARM window scheduler needs tens of
-  // milliseconds of accuracy, not microseconds.
-  config.sync_cb = nullptr;
+  config.sync_cb = on_sntp_sync;
   if (esp_netif_sntp_init(&config) == ESP_OK) {
+    esp_sntp_set_sync_interval(SNTP_INTERVAL_MS);
     s_sntp_started = true;
     ESP_LOGI(TAG, "SNTP started against %s", ntpServer);
   }

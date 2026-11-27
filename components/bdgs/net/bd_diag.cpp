@@ -263,6 +263,17 @@ static String build_report() {
   doc["radio"] = radio_name();
   doc["uptime_s"] = (uint32_t)(millis() / 1000);
   doc["reset_reason"] = reset_reason_id();
+  {
+    BdNtpStats ntp;
+    bd_net_ntp_stats(&ntp);
+    if (ntp.measured) {
+      JsonObject n = doc["ntp"].to<JsonObject>();
+      n["correction_ms"] = ntp.lastCorrectionMs;
+      n["drift_ppm"] = ntp.lastDriftPpm;
+      n["max_ms"] = ntp.maxCorrectionMs;
+      n["interval_s"] = ntp.lastIntervalS;
+    }
+  }
   if (s_rolled_back[0]) doc["rolled_back"] = s_rolled_back;
   doc["interval_s"] = kIntervalS;
 

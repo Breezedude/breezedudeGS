@@ -292,6 +292,20 @@ size_t bd_ws_status_json(char* out, size_t cap) {
   resp["type"] = "status";
   resp["time"] = (uint32_t)time(nullptr);
   resp["uptime"] = (uint32_t)(millis() / 1000);
+  {
+    BdNtpStats ntp;
+    bd_net_ntp_stats(&ntp);
+    if (ntp.syncs) {
+      JsonObject n = resp["ntp"].to<JsonObject>();
+      n["interval"] = ntp.intervalS;
+      n["last"] = ntp.lastSync;
+      if (ntp.measured) {
+        n["correctionMs"] = ntp.lastCorrectionMs;
+        n["driftPpm"] = ntp.lastDriftPpm;
+        n["maxMs"] = ntp.maxCorrectionMs;
+      }
+    }
+  }
   resp["heap"] = ESP.getFreeHeap();
   resp["heapMin"] = (uint32_t)esp_get_minimum_free_heap_size();
   resp["heapBlock"] = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);

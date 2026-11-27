@@ -26,6 +26,20 @@ struct BdWifiStats {
 };
 void bd_net_wifi_stats(BdWifiStats* out);
 
+// Clock corrections by NTP (every 5 min). A correction is how far a sync had
+// to move the clock, i.e. how much it drifted since the sync before.
+struct BdNtpStats {
+  uint32_t syncs;             // since boot
+  uint32_t measured;          // syncs with a previous one to compare against
+  uint32_t lastSync;          // Unix time
+  int32_t lastCorrectionMs;   // positive: the clock was behind
+  uint32_t lastIntervalS;     // time since the sync before
+  int32_t lastDriftPpm;
+  int32_t maxCorrectionMs;    // largest absolute correction since boot
+  uint32_t intervalS;         // configured sync interval
+};
+void bd_net_ntp_stats(BdNtpStats* out);
+
 void bd_net_request_sta_reconnect();
 void bd_net_request_ap_restart();
 
