@@ -74,6 +74,11 @@ extern uint32_t adsl_crc_errors;
 extern uint32_t adsl_decode_fail;
 extern uint32_t adsl_decoded;
 extern uint32_t flarm_switch_us_max;
+// FLARM and ADS-L in one window (both switched on): short sync words that
+// matched neither protocol, i.e. noise.
+extern uint32_t fsk_unmatched;
+// The radio is in such a combined window right now.
+bool fsk_combined_active();
 extern uint32_t flarm_entry_late_ms_max;
 
 inline uint16_t get_uuid() { return (uint16_t)(0xFFFF & ESP.getEfuseMac()); }

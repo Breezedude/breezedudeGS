@@ -343,8 +343,6 @@ static uint32_t fsk_anchor_ms = 0;   // millis() of the UTC second the window be
 static time_t fsk_anchor_sec = 0;    // that same second, in UTC
 static time_t fsk_next_cycle = 0;    // earliest UTC second for the next window
 static uint32_t fsk_blind_switch_ms = 0;
-// Which protocol the next window serves; only meaningful when both are enabled.
-static bool fsk_next_is_adsl = false;
 
 uint32_t flarm_rx_frames = 0;
 uint32_t flarm_crc_errors = 0;
@@ -397,22 +395,57 @@ static bool mode_is_adsl(RadioMode m) {
   return m == RADIO_MODE_ADSL_LOW || m == RADIO_MODE_ADSL_HIGH;
 }
 
-// Applies the sync word and frame length of one of the two GFSK protocols. They
-// share the entire modem configuration - 100 kbps, +-50 kHz, BT 0.5, Manchester,
-// same channels - and differ only in these two settings.
+// FLARM and ADS-L together: their 48 bit sync words (Manchester on air) differ,
+// but both contain the 16 bits 0x96A5 - FLARM at bits 2-17, ADS-L at bits
+// 26-41. With that as the sync word one receive window catches both, and the
+// rest of each sync word, still in the received bits, tells them apart:
+//   FLARM: 30 more sync bits (010101 66 65 96), then 52 bytes
+//   ADS-L:  6 more sync bits (101010),         then 48 bytes
+// 56 bytes cover the longer of the two. The short sync word also fires on noise
+// now and then, about 4.5 ms each; fsk_unmatched counts those.
+static const uint8_t FSK_COMBINED_SYNC[2] = {0x96, 0xA5};
+static constexpr uint8_t FSK_COMBINED_LEN = 56;
+static constexpr uint32_t FSK_COMBINED_FLARM_TAIL = 0x15666596;  // 30 bits
+static constexpr uint8_t FSK_COMBINED_ADSL_TAIL = 0x2A;          // 6 bits
+uint32_t fsk_unmatched = 0;
+
+enum FskProto : uint8_t { FSK_PROTO_NONE, FSK_PROTO_FLARM, FSK_PROTO_ADSL, FSK_PROTO_COMBINED };
+static FskProto s_fsk_proto = FSK_PROTO_NONE;
+
+// Both protocols wanted: every FSK window listens for both. Not in the debug
+// modes, which follow one protocol on purpose.
+static bool fsk_combined() {
+  return flarm_enabled() && adsl_enabled() && !flarm_verbose_ws && !adsl_verbose_ws;
+}
+
+bool fsk_combined_active() { return radio_mode != RADIO_MODE_FANET && s_fsk_proto == FSK_PROTO_COMBINED; }
+
+static FskProto fsk_proto_for(RadioMode mode) {
+  if (fsk_combined()) return FSK_PROTO_COMBINED;
+  return mode_is_adsl(mode) ? FSK_PROTO_ADSL : FSK_PROTO_FLARM;
+}
+
+// Applies the sync word and frame length for the GFSK protocol(s) of a window.
+// FLARM and ADS-L share the entire modem configuration - 100 kbps, +-50 kHz,
+// BT 0.5, Manchester, same channels - and differ only in these two settings.
 static void radio_apply_fsk_protocol(RadioMode mode) {
-  const bool adsl = mode_is_adsl(mode);
+  const FskProto proto = fsk_proto_for(mode);
   static const uint8_t flarmSync[6] = {0xA5, 0xA9, 0x55, 0x66, 0x65, 0x96};
 
   // Sync word must be set before the packet length: RadioLib derives the
   // preamble detector length from the sync word and preamble length together.
-  if (adsl) {
+  if (proto == FSK_PROTO_COMBINED) {
+    radio_phy->setSyncWord((uint8_t*)FSK_COMBINED_SYNC, sizeof(FSK_COMBINED_SYNC));
+  } else if (proto == FSK_PROTO_ADSL) {
     radio_phy->setSyncWord((uint8_t*)ADSL_SYNCWORD, ADSL_SYNCWORD_LEN);
   } else {
     radio_phy->setSyncWord((uint8_t*)flarmSync, sizeof(flarmSync));
   }
+  s_fsk_proto = proto;
 
-  const uint8_t rawLen = adsl ? ADSL_RAW_LEN : FLARM_RAW_LEN;
+  const uint8_t rawLen = proto == FSK_PROTO_COMBINED ? FSK_COMBINED_LEN
+                       : proto == FSK_PROTO_ADSL     ? ADSL_RAW_LEN
+                                                     : FLARM_RAW_LEN;
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
       radio_sx1276.fixedPacketLengthMode(rawLen);
@@ -438,7 +471,7 @@ static bool radio_apply_mode(RadioMode mode) {
   // new sync word - far cheaper than a full modem reconfiguration.
   if (mode != RADIO_MODE_FANET && radio_mode != RADIO_MODE_FANET) {
     radio_phy->standby();
-    if (mode_is_adsl(mode) != mode_is_adsl(radio_mode)) {
+    if (fsk_proto_for(mode) != s_fsk_proto) {
       radio_apply_fsk_protocol(mode);
     }
     if (radio_phy->setFrequency(freq) != RADIOLIB_ERR_NONE) return false;
@@ -587,11 +620,8 @@ void flarm_scheduler_tick() {
   // permanently and only the channels (and, if both are on, the protocols) take
   // turns. No LoRa modem switches happen at all in this mode.
   if (!fanet_enabled()) {
-    bool pickAdsl = wantAdsl;
-    if (wantFlarm && wantAdsl) {
-      uint32_t block = timeValid ? (uint32_t)(tv.tv_sec / 2) : (millis() / 2000);
-      pickAdsl = (block & 1) != 0;
-    }
+    // Both on: the FLARM slot pattern, every window hears ADS-L as well.
+    const bool pickAdsl = wantAdsl && !wantFlarm;
 
     if (pickAdsl) {
       if (millis() - fsk_blind_switch_ms >= ADSL_CHANNEL_MS || !mode_is_adsl(radio_mode)) {
@@ -613,9 +643,10 @@ void flarm_scheduler_tick() {
     return;
   }
 
-  // Pick the protocol for the upcoming window. With both enabled they alternate,
-  // so the combined time away from FANET stays within the duty profile.
-  const bool useAdsl = wantAdsl && (!wantFlarm || fsk_next_is_adsl);
+  // Pick the timing for the upcoming window. With both enabled every window is
+  // timed for FLARM and hears ADS-L too (fsk_combined), so each protocol gets
+  // every window instead of every other one at the same cost to FANET.
+  const bool useAdsl = wantAdsl && !wantFlarm;
 
   // Without a valid clock there is no second boundary to aim at. ADS-L does not
   // need one anyway; FLARM then degrades to a blind sweep.
@@ -635,7 +666,6 @@ void flarm_scheduler_tick() {
         radio_set_mode(highMode);
       } else {
         radio_set_mode(RADIO_MODE_FANET);
-        fsk_next_is_adsl = !fsk_next_is_adsl;
       }
       fsk_blind_switch_ms = now;
     }
@@ -691,7 +721,6 @@ void flarm_scheduler_tick() {
         // silently stretch every period by one second.
         fsk_next_cycle = fsk_anchor_sec + periods[fsk_period_idx];
         fsk_period_idx = (fsk_period_idx + 1) % 3;
-        fsk_next_is_adsl = !fsk_next_is_adsl;
       }
       break;
     }
@@ -808,6 +837,9 @@ static void flarm_verbose_dump(const uint8_t* raw, const uint8_t* payload, int r
   flarm_debug_print(hdr);
 }
 
+static void flarm_process_raw(const uint8_t* raw);
+static void adsl_process_raw(const uint8_t* raw);
+
 void handle_flarm() {
   if (radio_phy == nullptr || !receivedFlag) {
     return;
@@ -820,6 +852,51 @@ void handle_flarm() {
   if (state != RADIOLIB_ERR_NONE) {
     return;
   }
+  flarm_process_raw(raw);
+}
+
+// `len` bytes starting `bitOffset` bits into `in`, MSB first as the radio
+// delivers them; `in` must hold one byte more than that.
+static void fsk_shift_bits(const uint8_t* in, uint32_t bitOffset, uint8_t* out, size_t len) {
+  const uint32_t byteOff = bitOffset / 8;
+  const uint8_t shift = bitOffset % 8;
+  for (size_t i = 0; i < len; i++) {
+    const uint8_t a = in[byteOff + i];
+    const uint8_t b = in[byteOff + i + 1];
+    out[i] = shift ? (uint8_t)((a << shift) | (b >> (8 - shift))) : a;
+  }
+}
+
+// FLARM and ADS-L in one window, see FSK_COMBINED_SYNC.
+static void handle_fsk_combined() {
+  if (radio_phy == nullptr || !receivedFlag) {
+    return;
+  }
+  receivedFlag = false;
+
+  uint8_t buf[FSK_COMBINED_LEN];
+  int state = radio_phy->readData(buf, FSK_COMBINED_LEN);
+  radio_phy->startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    return;
+  }
+
+  const uint32_t head = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
+                        ((uint32_t)buf[2] << 8) | buf[3];
+  if ((head >> 2) == FSK_COMBINED_FLARM_TAIL) {
+    uint8_t raw[FLARM_RAW_LEN];
+    fsk_shift_bits(buf, 30, raw, sizeof(raw));
+    flarm_process_raw(raw);
+  } else if ((buf[0] >> 2) == FSK_COMBINED_ADSL_TAIL) {
+    uint8_t raw[ADSL_RAW_LEN];
+    fsk_shift_bits(buf, 6, raw, sizeof(raw));
+    adsl_process_raw(raw);
+  } else {
+    fsk_unmatched++;
+  }
+}
+
+static void flarm_process_raw(const uint8_t* raw) {
   flarm_rx_frames++;
 
   uint8_t payload[FLARM_PAYLOAD_LEN];
@@ -936,6 +1013,10 @@ void handle_adsl() {
   if (state != RADIOLIB_ERR_NONE) {
     return;
   }
+  adsl_process_raw(raw);
+}
+
+static void adsl_process_raw(const uint8_t* raw) {
   adsl_rx_frames++;
 
   uint8_t frame[ADSL_FRAME_LEN];
@@ -1042,6 +1123,8 @@ uint32_t flarm_scheduler_next_delay_ms() { return UINT32_MAX; }
 uint32_t flarm_rx_frames = 0, flarm_crc_errors = 0, flarm_decode_fail = 0, flarm_decoded = 0;
 uint32_t adsl_rx_frames = 0, adsl_crc_errors = 0, adsl_decode_fail = 0, adsl_decoded = 0;
 uint32_t flarm_switch_us_max = 0, flarm_entry_late_ms_max = 0;
+uint32_t fsk_unmatched = 0;
+bool fsk_combined_active() { return false; }
 bool flarm_verbose_ws = false;
 bool adsl_verbose_ws = false;
 
@@ -1093,7 +1176,9 @@ void handle_fanet() {
 
 #if CONFIG_BDGS_ENABLE_FSK_RX
   if (radio_mode != RADIO_MODE_FANET) {
-    if (mode_is_adsl(radio_mode))
+    if (s_fsk_proto == FSK_PROTO_COMBINED)
+      handle_fsk_combined();
+    else if (mode_is_adsl(radio_mode))
       handle_adsl();
     else
       handle_flarm();

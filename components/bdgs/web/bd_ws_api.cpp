@@ -368,6 +368,11 @@ size_t bd_ws_status_json(char* out, size_t cap) {
     adsl["crcFail"] = adsl_crc_errors;
     adsl["decodeFail"] = adsl_decode_fail;
   }
+  if (settings.receiveFlarm && settings.receiveAdsl) {
+    // Both share every window (radio/bd_radio.cpp, FSK_COMBINED_SYNC).
+    radio["fskCombined"] = true;
+    radio["fskUnmatched"] = fsk_unmatched;
+  }
 
   if (settings.batteryPowered) {
     float voltage = getBatteryVoltage();

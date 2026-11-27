@@ -313,6 +313,7 @@ static String build_report() {
   counters["tracking_rx"] = tracking;
   counters["flarm_rx"] = flarm_decoded;
   counters["adsl_rx"] = adsl_decoded;
+  if (settings.receiveFlarm && settings.receiveAdsl) counters["fsk_unmatched"] = fsk_unmatched;
   counters["uploads_ok"] = ok;
   counters["uploads_failed"] = failed;
   counters["queue_dropped"] = dropped;
