@@ -312,7 +312,23 @@ void bd_net_request_ap_restart() {
 // boards), which can be off by tens to hundreds of ppm. Once an hour that
 // could add up to more than the 60 ms guard of the windows, so it syncs every
 // five minutes and records how far each sync had to move the clock.
+//
+// With WiFi modem sleep the access point holds the NTP answer until the
+// station next wakes, up to a listen interval (about a second), and lwIP takes
+// the server's time without correcting for the delay: the first measurement
+// on Prutting2 moved the clock by 716 ms. So the station sends each request
+// itself and switches power save off until the answer is in.
 #define SNTP_INTERVAL_MS (5UL * 60UL * 1000UL)
+// lwIP's own timer, only a fallback: every request of ours restarts it.
+#define SNTP_LWIP_FALLBACK_MS (15UL * 60UL * 1000UL)
+// Power save stays off at most this long when no answer comes.
+#define SNTP_ANSWER_TIMEOUT_MS 4000UL
+
+void bd_net_bulk_transfer(bool active);
+
+static bool s_ntp_pending = false;           // net task only
+static uint32_t s_ntp_request_ms = 0;
+static volatile bool s_ntp_answered = false;  // set by the SNTP callback
 
 static volatile int64_t s_ntp_prev_us = 0;       // NTP time at the previous sync, us
 static volatile int64_t s_ntp_prev_mono_us = 0;  // esp_timer_get_time() then
@@ -341,6 +357,32 @@ static void on_sntp_sync(struct timeval* tv) {
   s_ntp.syncs++;
   s_ntp.lastSync = (uint32_t)tv->tv_sec;
   portEXIT_CRITICAL(&s_ntp_mux);
+  s_ntp_answered = true;
+  if (s_net_task) xTaskNotifyGive(s_net_task);
+}
+
+// Power save off, then a request right away; ntp_tick() switches it back.
+static void ntp_request(bool restart) {
+  if (s_ntp_pending) return;
+  bd_net_bulk_transfer(true);
+  s_ntp_pending = true;
+  s_ntp_answered = false;
+  s_ntp_request_ms = millis();
+  if (restart) esp_sntp_restart();
+}
+
+// Net task: ends a request once answered or timed out, starts the next one
+// every SNTP_INTERVAL_MS while connected.
+static void ntp_tick() {
+  if (!s_sntp_started) return;
+  if (s_ntp_pending) {
+    if (s_ntp_answered || millis() - s_ntp_request_ms >= SNTP_ANSWER_TIMEOUT_MS) {
+      s_ntp_pending = false;
+      bd_net_bulk_transfer(false);
+    }
+    return;
+  }
+  if (millis() - s_ntp_request_ms >= SNTP_INTERVAL_MS) ntp_request(true);
 }
 
 void bd_net_ntp_stats(BdNtpStats* out) {
@@ -357,10 +399,15 @@ static void start_sntp() {
   config.start = true;
   config.server_from_dhcp = false;
   config.sync_cb = on_sntp_sync;
+  // The first request goes out with the init: power save off before it.
+  ntp_request(false);
   if (esp_netif_sntp_init(&config) == ESP_OK) {
-    esp_sntp_set_sync_interval(SNTP_INTERVAL_MS);
+    esp_sntp_set_sync_interval(SNTP_LWIP_FALLBACK_MS);
     s_sntp_started = true;
     ESP_LOGI(TAG, "SNTP started against %s", ntpServer);
+  } else {
+    s_ntp_pending = false;
+    bd_net_bulk_transfer(false);
   }
 }
 
@@ -869,6 +916,7 @@ static void net_tick() {
     if (!wifiConnected) wifiConnected = true;
     s_offline_since_ms = 0;
     track_link_quality();
+    ntp_tick();
     update_internet_status();
     bd_fwupdate_check(false);
   }
