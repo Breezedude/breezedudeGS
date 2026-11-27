@@ -310,9 +310,19 @@ void configure_lora_radio(bool fastMode) {
 // lib/FANETLORA/radio/fmac.h). A stationary station with NTP can therefore aim
 // straight at those windows instead of sweeping blindly.
 //
-// ADS-L has no such structure - it uses CSMA with a random backoff (spec D.4),
-// so a sender may transmit at any time. Its capture rate is simply proportional
-// to dwell time, which means the ADS-L window can be placed anywhere.
+// ADS-L senders that follow the OGN tracker (pjalocha esp32-ogn-tracker,
+// freqplan.h: channel = slot XOR ogn) use the same two slots on the opposite
+// channels: 868.4 MHz in the first, 868.2 MHz in the second. In any slot FLARM
+// and ADS-L are therefore on different frequencies, and one receiver can only
+// hear one of them:
+//
+//                 slot 0 (400..800)   slot 1 (850..1200)
+//      FLARM         868.2 (LOW)         868.4 (HIGH)
+//      ADS-L         868.4 (HIGH)        868.2 (LOW)
+//
+// With both protocols on, a window stays on one channel (alternating per
+// window) and listens for both (FSK_COMBINED_SYNC): FLARM in one slot, ADS-L in
+// the other, and an ADS-L sender that ignores the slots all window long.
 //
 // The guard band is wider than GXAirCom's 30 ms because NTP jitters more than a
 // GPS PPS pulse. Light sleep adds its own wake latency (~1 ms at 160 MHz), well
@@ -322,10 +332,9 @@ void configure_lora_radio(bool fastMode) {
 #define FLARM_HIGH_BEGIN_MS (850 - FLARM_GUARD_MS)
 #define FLARM_WINDOW_END_MS (1200 + FLARM_GUARD_MS)
 
-// ADS-L dwell, split evenly over both channels. Sized to match the FLARM
-// excursion so either protocol costs the same share of FANET time.
-#define ADSL_CHANNEL_MS 460
-#define ADSL_WINDOW_END_MS (2 * ADSL_CHANNEL_MS)
+// Where a window ends, as time into the following second: the first slot of a
+// window starts after it.
+#define FSK_SLOT_SECOND_BEGIN_MS (FLARM_WINDOW_END_MS - 1000)
 
 // Seconds between the start of one window and the next. Rotating rather than
 // fixed so we never keep hitting (or keep missing) the same transmit slot of a
@@ -581,6 +590,19 @@ static void radio_set_mode(RadioMode mode) {
   if (dt > flarm_switch_us_max) flarm_switch_us_max = dt;
 }
 
+// The channel of the second slot of the current window; equal to the first in
+// a combined window, which stays on one channel.
+static RadioMode s_window_second = RADIO_MODE_FLARM_HIGH;
+// Channel of the next combined window; they alternate.
+static bool s_combined_high = false;
+
+// Mode for slot 0 or 1 of a window (see the slot plan above).
+static RadioMode slot_mode(bool adslOnly, bool combined, int slot, bool combinedHigh) {
+  if (combined) return combinedHigh ? RADIO_MODE_FLARM_HIGH : RADIO_MODE_FLARM_LOW;
+  if (adslOnly) return slot == 0 ? RADIO_MODE_ADSL_HIGH : RADIO_MODE_ADSL_LOW;
+  return slot == 0 ? RADIO_MODE_FLARM_LOW : RADIO_MODE_FLARM_HIGH;
+}
+
 void flarm_scheduler_tick() {
   const bool wantFlarm = flarm_enabled();
   const bool wantAdsl = adsl_enabled();
@@ -594,7 +616,7 @@ void flarm_scheduler_tick() {
 
   // Debug mode: stay on FSK permanently and just alternate the two channels, so
   // a transmitter under development is heard regardless of whether it respects
-  // the FLARM time slots. This gives up FANET reception while it is active.
+  // the time slots. This gives up FANET reception while it is active.
   if (flarm_verbose_ws || adsl_verbose_ws) {
     const bool debugAdsl = adsl_verbose_ws && wantAdsl;
     const RadioMode lowMode = debugAdsl ? RADIO_MODE_ADSL_LOW : RADIO_MODE_FLARM_LOW;
@@ -610,63 +632,48 @@ void flarm_scheduler_tick() {
     return;
   }
 
+  const bool combined = wantFlarm && wantAdsl;
+  const bool adslOnly = wantAdsl && !wantFlarm;
+
   const uint8_t* periods = fsk_periods();
   struct timeval tv;
   gettimeofday(&tv, nullptr);
   const bool timeValid = tv.tv_sec > 1600000000;  // clock has seen NTP
   const uint32_t msInSec = timeValid ? (uint32_t)(tv.tv_usec / 1000) : 0;
 
-  // With FANET switched off there is no budget to divide: the radio stays on FSK
-  // permanently and only the channels (and, if both are on, the protocols) take
-  // turns. No LoRa modem switches happen at all in this mode.
-  if (!fanet_enabled()) {
-    // Both on: the FLARM slot pattern, every window hears ADS-L as well.
-    const bool pickAdsl = wantAdsl && !wantFlarm;
+  // Without a clock there is no slot to aim at: sweep the channels blindly.
+  const RadioMode blindLow = adslOnly ? RADIO_MODE_ADSL_LOW : RADIO_MODE_FLARM_LOW;
+  const RadioMode blindHigh = adslOnly ? RADIO_MODE_ADSL_HIGH : RADIO_MODE_FLARM_HIGH;
 
-    if (pickAdsl) {
-      if (millis() - fsk_blind_switch_ms >= ADSL_CHANNEL_MS || !mode_is_adsl(radio_mode)) {
-        radio_set_mode(radio_mode == RADIO_MODE_ADSL_LOW ? RADIO_MODE_ADSL_HIGH
-                                                         : RADIO_MODE_ADSL_LOW);
-        fsk_blind_switch_ms = millis();
-      }
-    } else if (timeValid) {
-      const bool high =
-          (msInSec >= FLARM_HIGH_BEGIN_MS) || (msInSec < (FLARM_WINDOW_END_MS - 1000));
-      radio_set_mode(high ? RADIO_MODE_FLARM_HIGH : RADIO_MODE_FLARM_LOW);
-    } else {
-      if (millis() - fsk_blind_switch_ms >= FSK_BLIND_WINDOW_MS || !mode_is_flarm(radio_mode)) {
-        radio_set_mode(radio_mode == RADIO_MODE_FLARM_LOW ? RADIO_MODE_FLARM_HIGH
-                                                          : RADIO_MODE_FLARM_LOW);
-        fsk_blind_switch_ms = millis();
-      }
+  // With FANET switched off there is no budget to divide: the radio stays on FSK
+  // permanently and follows the slot plan second by second. No LoRa modem
+  // switches happen at all in this mode.
+  if (!fanet_enabled()) {
+    if (timeValid) {
+      // A "slot second" runs from FSK_SLOT_SECOND_BEGIN_MS to the same point of
+      // the next second and holds both slots.
+      const bool slot0 = msInSec >= FSK_SLOT_SECOND_BEGIN_MS && msInSec < FLARM_HIGH_BEGIN_MS;
+      const time_t slotSecond = tv.tv_sec - (msInSec < FSK_SLOT_SECOND_BEGIN_MS ? 1 : 0);
+      radio_set_mode(slot_mode(adslOnly, combined, slot0 ? 0 : 1, (slotSecond & 1) != 0));
+    } else if (millis() - fsk_blind_switch_ms >= FSK_BLIND_WINDOW_MS ||
+               (radio_mode != blindLow && radio_mode != blindHigh)) {
+      radio_set_mode(radio_mode == blindLow ? blindHigh : blindLow);
+      fsk_blind_switch_ms = millis();
     }
     return;
   }
 
-  // Pick the timing for the upcoming window. With both enabled every window is
-  // timed for FLARM and hears ADS-L too (fsk_combined), so each protocol gets
-  // every window instead of every other one at the same cost to FANET.
-  const bool useAdsl = wantAdsl && !wantFlarm;
-
-  // Without a valid clock there is no second boundary to aim at. ADS-L does not
-  // need one anyway; FLARM then degrades to a blind sweep.
   if (!timeValid) {
     uint32_t now = millis();
     uint32_t elapsed = now - fsk_blind_switch_ms;
     uint8_t profile = settings.flarmDutyProfile <= 2 ? settings.flarmDutyProfile : 0;
-    const RadioMode lowMode = useAdsl ? RADIO_MODE_ADSL_LOW : RADIO_MODE_FLARM_LOW;
-    const RadioMode highMode = useAdsl ? RADIO_MODE_ADSL_HIGH : RADIO_MODE_FLARM_HIGH;
     if (radio_mode == RADIO_MODE_FANET) {
       if (elapsed >= FSK_BLIND_LORA_MS[profile]) {
-        radio_set_mode(lowMode);
+        radio_set_mode(blindLow);
         fsk_blind_switch_ms = now;
       }
     } else if (elapsed >= FSK_BLIND_WINDOW_MS) {
-      if (radio_mode == lowMode) {
-        radio_set_mode(highMode);
-      } else {
-        radio_set_mode(RADIO_MODE_FANET);
-      }
+      radio_set_mode(radio_mode == blindLow ? blindHigh : RADIO_MODE_FANET);
       fsk_blind_switch_ms = now;
     }
     return;
@@ -674,56 +681,35 @@ void flarm_scheduler_tick() {
 
   const uint32_t now = millis();
 
-  switch (radio_mode) {
-    case RADIO_MODE_FANET: {
-      if (tv.tv_sec < fsk_next_cycle) return;
-      if (useAdsl) {
-        // No transmit slots to hit, so start as soon as the cycle is due.
-        fsk_anchor_ms = now;
-        fsk_anchor_sec = tv.tv_sec;
-        radio_set_mode(RADIO_MODE_ADSL_LOW);
-        break;
-      }
-      // Only start at the head of the low window. Entering late would catch a
-      // fragment of it, and simply waiting for the next second costs nothing
-      // once the cycle is already due.
-      if (msInSec < FLARM_LOW_BEGIN_MS || msInSec >= FLARM_HIGH_BEGIN_MS) return;
-      fsk_anchor_ms = now - msInSec;
-      fsk_anchor_sec = tv.tv_sec;
-      {
-        uint32_t late = msInSec - FLARM_LOW_BEGIN_MS;
-        if (late > flarm_entry_late_ms_max) flarm_entry_late_ms_max = late;
-      }
-      radio_set_mode(RADIO_MODE_FLARM_LOW);
-      break;
+  if (radio_mode == RADIO_MODE_FANET) {
+    if (tv.tv_sec < fsk_next_cycle) return;
+    // Only start at the head of the first slot. Entering late would catch a
+    // fragment of it, and simply waiting for the next second costs nothing
+    // once the cycle is already due.
+    if (msInSec < FLARM_LOW_BEGIN_MS || msInSec >= FLARM_HIGH_BEGIN_MS) return;
+    fsk_anchor_ms = now - msInSec;
+    fsk_anchor_sec = tv.tv_sec;
+    {
+      uint32_t late = msInSec - FLARM_LOW_BEGIN_MS;
+      if (late > flarm_entry_late_ms_max) flarm_entry_late_ms_max = late;
     }
+    s_window_second = slot_mode(adslOnly, combined, 1, s_combined_high);
+    radio_set_mode(slot_mode(adslOnly, combined, 0, s_combined_high));
+    return;
+  }
 
-    case RADIO_MODE_FLARM_LOW:
-      if (now - fsk_anchor_ms >= FLARM_HIGH_BEGIN_MS) {
-        radio_set_mode(RADIO_MODE_FLARM_HIGH);
-      }
-      break;
-
-    case RADIO_MODE_ADSL_LOW:
-      if (now - fsk_anchor_ms >= ADSL_CHANNEL_MS) {
-        radio_set_mode(RADIO_MODE_ADSL_HIGH);
-      }
-      break;
-
-    case RADIO_MODE_FLARM_HIGH:
-    case RADIO_MODE_ADSL_HIGH: {
-      const uint32_t windowEnd =
-          mode_is_adsl(radio_mode) ? ADSL_WINDOW_END_MS : FLARM_WINDOW_END_MS;
-      if (now - fsk_anchor_ms >= windowEnd) {
-        radio_set_mode(RADIO_MODE_FANET);
-        // Measured from the window's own second, not from now: a FLARM window
-        // ends 260 ms into the following second, so using tv.tv_sec here would
-        // silently stretch every period by one second.
-        fsk_next_cycle = fsk_anchor_sec + periods[fsk_period_idx];
-        fsk_period_idx = (fsk_period_idx + 1) % 3;
-      }
-      break;
-    }
+  // Inside a window.
+  const uint32_t t = now - fsk_anchor_ms;
+  if (t >= FLARM_WINDOW_END_MS) {
+    radio_set_mode(RADIO_MODE_FANET);
+    // Measured from the window's own second, not from now: a window ends 260 ms
+    // into the following second, so using tv.tv_sec here would silently
+    // stretch every period by one second.
+    fsk_next_cycle = fsk_anchor_sec + periods[fsk_period_idx];
+    fsk_period_idx = (fsk_period_idx + 1) % 3;
+    s_combined_high = !s_combined_high;
+  } else if (t >= FLARM_HIGH_BEGIN_MS && radio_mode != s_window_second) {
+    radio_set_mode(s_window_second);
   }
 }
 
@@ -752,20 +738,16 @@ uint32_t flarm_scheduler_next_delay_ms() {
   };
 
   if (!fanet_enabled()) {
-    if (mode_is_adsl(radio_mode)) return remaining(fsk_blind_switch_ms + ADSL_CHANNEL_MS, now);
     if (timeValid) {
-      // Channel follows the FLARM slot boundaries each second. The tick keeps
-      // the high channel until FLARM_WINDOW_END_MS has passed into the next
-      // second, so that overrun is the first boundary to aim at.
+      // The channel changes at the slot boundaries of every second.
       const uint32_t msInSec = (uint32_t)(tv.tv_usec / 1000);
-      const uint32_t highOverrun = FLARM_WINDOW_END_MS - 1000;
       uint32_t nextBoundary;
-      if (msInSec < highOverrun) {
-        nextBoundary = highOverrun - msInSec;  // high -> low
+      if (msInSec < FSK_SLOT_SECOND_BEGIN_MS) {
+        nextBoundary = FSK_SLOT_SECOND_BEGIN_MS - msInSec;
       } else if (msInSec < FLARM_HIGH_BEGIN_MS) {
-        nextBoundary = FLARM_HIGH_BEGIN_MS - msInSec;  // low -> high
+        nextBoundary = FLARM_HIGH_BEGIN_MS - msInSec;
       } else {
-        nextBoundary = 1000 - msInSec + highOverrun;  // high, across the second
+        nextBoundary = 1000 - msInSec + FSK_SLOT_SECOND_BEGIN_MS;
       }
       return nextBoundary > 0 ? nextBoundary : 1;
     }
@@ -779,31 +761,25 @@ uint32_t flarm_scheduler_next_delay_ms() {
     return remaining(fsk_blind_switch_ms + window, now);
   }
 
-  switch (radio_mode) {
-    case RADIO_MODE_FANET: {
-      const uint32_t msInSec = (uint32_t)(tv.tv_usec / 1000);
-      int64_t secondsToGo = (int64_t)fsk_next_cycle - (int64_t)tv.tv_sec;
-      if (secondsToGo > 0) {
-        // Aim at the start of the low window in the cycle's second.
-        int64_t ms = secondsToGo * 1000 + (int64_t)FLARM_LOW_BEGIN_MS - (int64_t)msInSec;
-        if (ms < 1) ms = 1;
-        return (uint32_t)(ms > 1000 ? 1000 : ms);  // re-check at least every second
-      }
-      // Cycle is due: wait for the window to open, or retry next second.
-      if (msInSec < FLARM_LOW_BEGIN_MS) return FLARM_LOW_BEGIN_MS - msInSec;
-      if (msInSec >= FLARM_HIGH_BEGIN_MS) return (1000 - msInSec) + FLARM_LOW_BEGIN_MS;
-      return 1;
+  if (radio_mode == RADIO_MODE_FANET) {
+    const uint32_t msInSec = (uint32_t)(tv.tv_usec / 1000);
+    int64_t secondsToGo = (int64_t)fsk_next_cycle - (int64_t)tv.tv_sec;
+    if (secondsToGo > 0) {
+      // Aim at the start of the first slot in the cycle's second.
+      int64_t ms = secondsToGo * 1000 + (int64_t)FLARM_LOW_BEGIN_MS - (int64_t)msInSec;
+      if (ms < 1) ms = 1;
+      return (uint32_t)(ms > 1000 ? 1000 : ms);  // re-check at least every second
     }
-    case RADIO_MODE_FLARM_LOW:
-      return remaining(fsk_anchor_ms + FLARM_HIGH_BEGIN_MS, now);
-    case RADIO_MODE_ADSL_LOW:
-      return remaining(fsk_anchor_ms + ADSL_CHANNEL_MS, now);
-    case RADIO_MODE_FLARM_HIGH:
-      return remaining(fsk_anchor_ms + FLARM_WINDOW_END_MS, now);
-    case RADIO_MODE_ADSL_HIGH:
-      return remaining(fsk_anchor_ms + ADSL_WINDOW_END_MS, now);
+    // Cycle is due: wait for the window to open, or retry next second.
+    if (msInSec < FLARM_LOW_BEGIN_MS) return FLARM_LOW_BEGIN_MS - msInSec;
+    if (msInSec >= FLARM_HIGH_BEGIN_MS) return (1000 - msInSec) + FLARM_LOW_BEGIN_MS;
+    return 1;
   }
-  return 10;
+
+  if (now - fsk_anchor_ms < FLARM_HIGH_BEGIN_MS && radio_mode != s_window_second) {
+    return remaining(fsk_anchor_ms + FLARM_HIGH_BEGIN_MS, now);
+  }
+  return remaining(fsk_anchor_ms + FLARM_WINDOW_END_MS, now);
 }
 
 // ── FLARM / ADS-L frame debugging ───────────────────────────────────────────
