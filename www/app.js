@@ -1409,6 +1409,7 @@ function stationDetailHtml(r) {
 // under one address) shows every protocol that arrived in this time.
 const TRACK_SOURCE_WINDOW_MS = 3000;
 const TRACK_SOURCES = ['FANET', 'FLARM', 'ADS-L'];
+const FANET_STATE_KEEP_MS = 60000;
 
 function onTracking(t) {
   const id = fanetId(t.vid, t.fanet_id);
@@ -1421,6 +1422,18 @@ function onTracking(t) {
   const prev = state.tracking.get(id);
   const seen = Object.assign({}, prev && prev.seen);
   seen[src] = Math.max(seen[src] || 0, heardMs);
+  // FLARM and ADS-L only say "on ground". A FANET ground state of the same
+  // sender (walking, landed well, ...) says more, so it stays for a minute.
+  let trackState = t.state && t.state !== '-' ? t.state : '';
+  let fanetState = prev ? prev.fanetState : '';
+  let fanetStateAt = prev ? prev.fanetStateAt : 0;
+  if (src === 'FANET' && trackState) {
+    fanetState = trackState;
+    fanetStateAt = heardMs;
+  } else if (trackState === 'On ground' && fanetState && fanetState !== 'Flying' &&
+             heardMs - fanetStateAt <= FANET_STATE_KEEP_MS) {
+    trackState = fanetState;
+  }
   state.tracking.set(id, {
     id,
     name: t.name || '',
@@ -1428,7 +1441,9 @@ function onTracking(t) {
     seen,
     noTrack: !!t.notrack,
     acft: t.acft && t.acft !== '-' ? t.acft : '',
-    state: t.state && t.state !== '-' ? t.state : '',
+    state: trackState,
+    fanetState,
+    fanetStateAt,
     flying: motion(t.spd) !== null,
     lat: t.lat,
     lon: t.lon,

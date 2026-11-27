@@ -158,7 +158,11 @@ void fillTracking(JsonObject t, trackingData* td) {
              : (td->srcProto == TRACK_SRC_ADSL) ? "ADS-L"
                                                 : "FANET";
   t["notrack"] = td->noTrack;
-  if (td->state < 17) {
+  if (td->srcProto != TRACK_SRC_FANET && td->state == state_Other) {
+    // FLARM and ADS-L only know "on ground" and "airborne"; the FANET ground
+    // states (walking, vehicle, ...) do not exist there.
+    t["state"] = "On ground";
+  } else if (td->state < 17) {
     t["state"] = trck_state_names[td->state];
   } else {
     t["state"] = "-";
