@@ -349,6 +349,10 @@ tr.open .chevron { transform: rotate(90deg); color: var(--accent); }
 .tag.src-FLARM { color: var(--c-flarm); border-color: currentColor; }
 .tag.src-ADS-L { color: var(--c-adsl); border-color: currentColor; }
 .tag.src-FANET { color: var(--c-fanet); border-color: currentColor; }
+/* Room for all three protocol pills, so the column does not jump when a sender
+   is heard on another protocol (the mobile card layout overrides the width). */
+.src-col { width: 13.5rem; min-width: 13.5rem; }
+.src-pills { display: inline-flex; gap: 4px; white-space: nowrap; vertical-align: middle; }
 
 /* station details */
 tr.detail td { padding: 0 16px 16px !important; background: var(--surface-2); white-space: normal; }

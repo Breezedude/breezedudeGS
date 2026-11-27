@@ -429,6 +429,16 @@ function onInfo(info) {
   renderFirmware();
 }
 
+// How far each NTP sync had to move the clock: the drift since the sync before.
+// The FLARM/ADS-L windows allow about 60 ms.
+function ntpText(n) {
+  if (!n) return 'not synchronised';
+  const every = `synced every ${Math.round(n.interval / 60)} min`;
+  if (n.correctionMs === undefined) return every;
+  const sign = n.correctionMs > 0 ? '+' : '';
+  return `${every}, last correction ${sign}${n.correctionMs} ms (${n.driftPpm} ppm), largest ${n.maxMs} ms`;
+}
+
 function renderDeviceInfo() {
   const i = state.info;
   if (!i) return;
@@ -447,6 +457,7 @@ function renderDeviceInfo() {
     ['MAC', i.mac],
     ['IP', wifi.ip || '-'],
     ['Uptime', s.uptime !== undefined ? durationText(s.uptime) : '-'],
+    ['Clock (NTP)', ntpText(s.ntp)],
     ['Free memory', s.heap ? `${Math.round(s.heap / 1024)} kB (lowest ${Math.round(s.heapMin / 1024)} kB)` : '-'],
     ['Largest free block', s.heapBlock ? `${Math.round(s.heapBlock / 1024)} kB` : '-'],
     ['Live data lost', s.ws ? `${s.ws.dropped} messages, ${s.ws.resyncs} resyncs` : '-'],
@@ -1394,13 +1405,27 @@ function stationDetailHtml(r) {
 }
 
 // ------------------------------------------------------------ live traffic --
+// A sender heard on several protocols (a beacon sending FANET, FLARM and ADS-L
+// under one address) shows every protocol that arrived in this time.
+const TRACK_SOURCE_WINDOW_MS = 3000;
+const TRACK_SOURCES = ['FANET', 'FLARM', 'ADS-L'];
+
 function onTracking(t) {
   const id = fanetId(t.vid, t.fanet_id);
   const motion = (v) => (v === '-' || v === undefined ? null : v);
+  const src = t.src || 'FANET';
+  // Live packets carry whole seconds; take the arrival instead, so the 3 s
+  // window is not cut short. Snapshot entries keep their own time.
+  const packetMs = t.tLastMsg > 1e9 ? t.tLastMsg * 1000 : Date.now();
+  const heardMs = Math.abs(Date.now() - packetMs) < 2000 ? Date.now() : packetMs;
+  const prev = state.tracking.get(id);
+  const seen = Object.assign({}, prev && prev.seen);
+  seen[src] = Math.max(seen[src] || 0, heardMs);
   state.tracking.set(id, {
     id,
     name: t.name || '',
-    src: t.src || 'FANET',
+    src,
+    seen,
     noTrack: !!t.notrack,
     acft: t.acft && t.acft !== '-' ? t.acft : '',
     state: t.state && t.state !== '-' ? t.state : '',
@@ -1416,6 +1441,13 @@ function onTracking(t) {
     lastSeen: t.tLastMsg > 1e9 ? t.tLastMsg * 1000 : Date.now(),
   });
   renderTracking();
+}
+
+function sourcePills(t) {
+  const now = Date.now();
+  const recent = TRACK_SOURCES.filter((p) => t.seen && now - (t.seen[p] || 0) <= TRACK_SOURCE_WINDOW_MS);
+  const shown = recent.length ? recent : [t.src];
+  return `<span class="src-pills">${shown.map((p) => `<span class="tag src-${p}">${p}</span>`).join('')}</span>`;
 }
 
 let trackingRenderPending = false;
@@ -1438,7 +1470,7 @@ function renderTracking() {
       return `<tr class="row" style="cursor:default">
         <td><div class="name-cell"><div><div class="name">${esc(t.name || t.id)}</div>
           <div class="id">${t.id}</div></div></div></td>
-        <td data-label="Source"><span class="tag src-${t.src}">${t.src}</span>${t.noTrack ? ' <span class="tag" title="Not forwarded to OGN">no-track</span>' : ''}</td>
+        <td data-label="Source" class="src-col">${sourcePills(t)}${t.noTrack ? ' <span class="tag" title="Not forwarded to OGN">no-track</span>' : ''}</td>
         <td data-label="Type">${esc(t.acft || '-')}</td>
         <td data-label="State" class="hide-sm">${esc(t.state || '-')}</td>
         <td data-label="Distance">${map}</td>
