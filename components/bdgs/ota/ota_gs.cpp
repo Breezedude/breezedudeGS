@@ -23,6 +23,7 @@
 #include "bd_state.h"
 #include "bd_web.h"
 #include "esp_debug_helpers.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 
@@ -98,9 +99,30 @@ static constexpr uint32_t OTA_GS_ACK_TIMEOUT_MS = 4000UL;
 // this long in total (see the handshake in ota_gs_try_update).
 static constexpr uint32_t OTA_GS_START_RETRY_MS = 1500UL;
 static constexpr uint32_t OTA_GS_START_TOTAL_MS = 12000UL;
-static constexpr uint16_t OTA_GS_POST_ACK_DELAY_MS = 35u;
+// Chunk timing. A sensor (protocol v4) answers a chunk 8 ms after it was
+// received (OTA_LORA_ACK_TURNAROUND_MS), and the ACK is about 10 ms on air:
+// 1315 ACKs on 2026-11-27 came 14-29 ms after the chunk had been sent. When
+// none comes, the sensor did not get the chunk or this station missed the ACK;
+// either way the chunk goes out again - a sensor that already has it answers a
+// repeat at once. Before, this station waited for the sensor's own resend of
+// its ACK, which comes after a second (OTA_LORA_PROACTIVE_ACK_INTERVAL_MS):
+// at 10 % lost chunks that was more than half of the transfer time.
+//
+// The first OTA_GS_CHUNK_FAST_ATTEMPTS sends of a chunk each wait this long,
+// twice the slowest ACK seen. A shorter wait would send a chunk on top of a
+// late ACK and lose both.
+static constexpr uint32_t OTA_GS_ACK_FAST_TIMEOUT_MS = 60UL;
+static constexpr uint8_t OTA_GS_CHUNK_FAST_ATTEMPTS = 4u;
+// After that the link is bad or the sensor is busy: wait long (its resends of
+// the ACK come at 1, 2 and 3 s), with a growing pause between the sends.
 static constexpr uint16_t OTA_GS_RETRY_BACKOFF_MS = 80u;
 static constexpr uint8_t OTA_GS_CHUNK_MAX_ATTEMPTS = 15u;
+// Pause after an ACK before the next chunk: the sensor has just sent its ACK
+// and needs a few milliseconds to listen again (RC standby, TCXO, SPI). 35 ms
+// cost 20 s per transfer; protocol v3 sensors (firmware 1.0.x) keep them, they
+// were not measured.
+static constexpr uint16_t OTA_GS_POST_ACK_DELAY_MS = 12u;
+static constexpr uint16_t OTA_GS_POST_ACK_DELAY_V3_MS = 35u;
 // FINISH: sent this often at most, each time waiting this long for the answer.
 static constexpr uint8_t OTA_GS_FINISH_SENDS = 3u;
 static constexpr uint32_t OTA_GS_FINISH_WAIT_MS = 5000UL;
@@ -923,8 +945,11 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
     uint32_t txMs = 0;
     uint32_t ackMs = 0;
     for(uint8_t attempt = 0; attempt < OTA_GS_CHUNK_MAX_ATTEMPTS && !accepted; ++attempt) {
+      const bool fast = attempt < OTA_GS_CHUNK_FAST_ATTEMPTS;
       if(attempt > 0u) {
-        delay((uint32_t)OTA_GS_RETRY_BACKOFF_MS * attempt);
+        // A few milliseconds of jitter, so a repeat does not meet the same
+        // periodic interference again.
+        delay(fast ? (esp_random() % 8u) : (uint32_t)OTA_GS_RETRY_BACKOFF_MS * (attempt - OTA_GS_CHUNK_FAST_ATTEMPTS + 1u));
       }
 
       const uint32_t txStartMs = millis();
@@ -935,7 +960,7 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
       txMs = txEndMs - txStartMs;
 
       OtaAckInfo ackInfo;
-      if(waitForAck(ann.nonce, ackInfo, OTA_GS_ACK_TIMEOUT_MS)) {
+      if(waitForAck(ann.nonce, ackInfo, fast ? OTA_GS_ACK_FAST_TIMEOUT_MS : OTA_GS_ACK_TIMEOUT_MS)) {
         ackMs = millis() - txEndMs;
         lastAckMs = millis() | 1u;
         snr = radio_phy->getSNR();
@@ -946,7 +971,7 @@ static bool streamFirmware(const OtaAnnouncement& ann, const OtaManifest& manife
           proactiveAckResendCount = ackInfo.proactiveAckResendCount;
           deviceSnr = ackInfo.chunkSnr;
           deviceRssi = ackInfo.chunkRssi;
-          delay(OTA_GS_POST_ACK_DELAY_MS);
+          delay(s_active_proto >= 4u ? OTA_GS_POST_ACK_DELAY_MS : OTA_GS_POST_ACK_DELAY_V3_MS);
         } else if(ackInfo.status == OTA_ERR_SIZE) {
           ota_status(String("OTA: device rejected size at seq ") + seq);
           chunkRetries.push_back(OTA_GS_STAT_RETRY_ABORT);
