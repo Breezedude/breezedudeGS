@@ -412,7 +412,7 @@ function renderKpis() {
   }
 
   const battery = s && Number.isFinite(s.battery) ? s.battery : null;
-  $('kpiBatteryCard').hidden = !(state.config && state.config.batteryPowered);
+  $('kpiBatteryCard').hidden = !(hasBatterySense() && state.config && state.config.batteryPowered);
   if (battery !== null) {
     $('kpiBattery').innerHTML = `${battery.toFixed(2)}<span class="unit">V</span>`;
     const trend = batteryTrend();
@@ -427,6 +427,23 @@ function onInfo(info) {
   renderChannelOptions();
   renderDeviceInfo();
   renderFirmware();
+  applyBoard();
+}
+
+// Some boards cannot measure their battery. Running on one is still a choice
+// there: the night schedule and the WiFi power saving depend on it.
+function hasBatterySense() {
+  return !state.info || state.info.batterySense !== false;
+}
+
+function applyBoard() {
+  const sense = hasBatterySense();
+  setText('batteryHint', sense
+    ? 'Measures the battery and shows its history on the dashboard'
+    : 'This board cannot measure the battery: no history and no protection against deep discharge');
+  $('solarField').hidden = !sense;
+  $('kpiBatteryCard').hidden = !(sense && state.config && state.config.batteryPowered);
+  renderBattery();
 }
 
 // How far each NTP sync had to move the clock: the drift since the sync before.
@@ -448,6 +465,7 @@ function renderDeviceInfo() {
     ['Firmware', `${i.version} (${i.compileTime})`],
     ['ESP-IDF', i.idf],
     ['Bootloader', i.bootloader],
+    ['Board', i.board || '-'],
     ['Chip', `${String(i.chip).toUpperCase()} v${Math.floor(i.chipRev / 100)}.${i.chipRev % 100}, ${i.cores} cores`],
     ['Flash', i.flashSize ? `${i.flashSize / 1048576} MB` : '-'],
     ['Sensor images', i.fwstore && i.fwstore.total ? `${Math.round(i.fwstore.free / 1024)} of ${Math.round(i.fwstore.total / 1024)} kB free` : '-'],
@@ -931,7 +949,7 @@ function batteryTrend() {
 function renderBattery() {
   const c = state.config;
   const b = state.stats && state.stats.bat;
-  const show = !!(c && c.batteryPowered);
+  const show = !!(c && c.batteryPowered) && hasBatterySense();
   $('batteryCard').hidden = !show;
   if (!show) return;
   if (!b) {

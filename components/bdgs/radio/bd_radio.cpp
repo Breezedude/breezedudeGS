@@ -11,6 +11,8 @@
 
 #include <sys/time.h>
 
+#include <new>
+
 #include "Arduino.h"
 #include "adsl.h"
 #include "bd_board.h"
@@ -44,7 +46,7 @@ static const char* TAG = "radio";
 // which since RadioLib 8 defaults to 1.6 V for every SX126x - the LLCC68 boards
 // run on a plain crystal and need it off. A wrong value leaves the oscillator
 // dead and the next command fails with RADIOLIB_ERR_SPI_CMD_FAILED.
-#define RADIO_SX1262_TCXO RadioLibTCXOVoltage_t::Voltage1V6
+#define RADIO_SX1262_TCXO (g_bd_board.tcxo1V8 ? RadioLibTCXOVoltage_t::Voltage1V8 : RadioLibTCXOVoltage_t::Voltage1V6)
 #define RADIO_LLCC68_TCXO RadioLibTCXOVoltage_t::VoltageNone
 
 // FANET: 868.2 MHz, LoRa SF7, 250 kHz, CR 4/5, 12 symbols preamble.
@@ -68,20 +70,38 @@ static const char* TAG = "radio";
 #endif
 
 // --- hardware ---------------------------------------------------------------
-static EspHal s_hal(BD_PIN_LORA_SCK, BD_PIN_LORA_MISO, BD_PIN_LORA_MOSI, SPI2_HOST,
-                    SPI_MASTER_FREQ_8M);
+// Created once the board is known, in memory reserved at link time. A board has
+// one transceiver, so the drivers tried one after the other share their memory:
+// only the pointer of the last one created is valid.
+template <typename T>
+struct Storage {
+  alignas(T) uint8_t bytes[sizeof(T)];
+};
+static Storage<EspHal> s_hal_mem;
+static Storage<Module> s_module_mem;
+static union {
+  Storage<SX1276> sx1276;
+  Storage<LLCC68> llcc68;
+  Storage<SX1262> sx1262;
+} s_driver_mem;
 
-// Kept by name: bd_radio_packet_rssi() talks to the SX126x through them.
-static Module* s_mod_sx1276 =
-    new Module(&s_hal, BD_PIN_LORA_CS, BD_PIN_LORA_DIO1, BD_PIN_LORA_RESET, RADIOLIB_NC);
-static Module* s_mod_llcc68 =
-    new Module(&s_hal, BD_PIN_LORA_CS, BD_PIN_LORA_DIO1, BD_PIN_LORA_RESET, BD_PIN_LORA_BUSY);
-static Module* s_mod_sx1262 =
-    new Module(&s_hal, BD_PIN_LORA_CS, BD_PIN_LORA_DIO1, BD_PIN_LORA_RESET, BD_PIN_LORA_BUSY);
+static EspHal* s_hal = nullptr;
+// Kept by name: bd_radio_packet_rssi() talks to the SX126x through it.
+static Module* s_module = nullptr;
 
-SX1276 radio_sx1276(s_mod_sx1276);
-LLCC68 radio_llcc68(s_mod_llcc68);
-SX1262 radio_sx1262(s_mod_sx1262);
+static SX1276* radio_sx1276 = nullptr;
+static LLCC68* radio_llcc68 = nullptr;
+static SX1262* radio_sx1262 = nullptr;
+
+static Module* create_module(bool busyLine) {
+  if (!s_hal) {
+    s_hal = new (s_hal_mem.bytes)
+        EspHal(BD_PIN_LORA_SCK, BD_PIN_LORA_MISO, BD_PIN_LORA_MOSI, SPI2_HOST, SPI_MASTER_FREQ_8M);
+  }
+  s_module = new (s_module_mem.bytes) Module(s_hal, BD_PIN_LORA_CS, BD_PIN_LORA_DIO1, BD_PIN_LORA_RESET,
+                                             busyLine ? (uint32_t)BD_PIN_LORA_BUSY : RADIOLIB_NC);
+  return s_module;
+}
 
 RadioModuleType lora_module = RADIO_MODULE_NONE;
 PhysicalLayer* radio_phy = nullptr;
@@ -141,8 +161,8 @@ RadioIrqFlag& RadioIrqFlag::operator=(bool value) {
 // and reset must not move, or the radio stops delivering packets. The pins are
 // excluded individually, which is the mechanism IDF documents for exactly this.
 static void radio_pins_keep_state_in_sleep() {
-  const int pins[] = {BD_PIN_LORA_CS,  BD_PIN_LORA_RESET, BD_PIN_LORA_BUSY,
-                      BD_PIN_LORA_SCK, BD_PIN_LORA_MISO,  BD_PIN_LORA_MOSI};
+  const int pins[] = {BD_PIN_LORA_CS,   BD_PIN_LORA_RESET, BD_PIN_LORA_BUSY, BD_PIN_LORA_SCK,
+                      BD_PIN_LORA_MISO, BD_PIN_LORA_MOSI,  BD_PIN_LORA_RXEN};
   for (int pin : pins) {
     if (pin >= 0) gpio_sleep_sel_dis((gpio_num_t)pin);
   }
@@ -221,38 +241,48 @@ static ConfigFSK_t fsk_config(uint32_t freqHz, bool sx127x) {
   return c;
 }
 
-static void set_tcxo_defaults() {
-  radio_sx1262.tcxoVoltage = RADIO_SX1262_TCXO;
-  radio_llcc68.tcxoVoltage = RADIO_LLCC68_TCXO;
+// Transmit settings of the SX126x, after every begin().
+static void apply_sx126x_tx_settings() {
+  radio_phy->setOutputPower(22);
+  static_cast<SX126x*>(radio_phy)->setRegulatorDCDC();
 }
 
 bool init_lora_radio() {
-  set_tcxo_defaults();
-  if (radio_sx1276.begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
-    radio_phy = (PhysicalLayer*)&radio_sx1276;
-    lora_module = RADIO_MODULE_SX1276;
-    ESP_LOGI(TAG, "radio: LoRa SX1276");
-    return true;
+  if (!g_bd_board.sx1262Only) {
+    radio_sx1276 = new (s_driver_mem.sx1276.bytes) SX1276(create_module(false));
+    if (radio_sx1276->begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
+      radio_phy = (PhysicalLayer*)radio_sx1276;
+      lora_module = RADIO_MODULE_SX1276;
+      ESP_LOGI(TAG, "radio: LoRa SX1276");
+      return true;
+    }
+    radio_sx1276 = nullptr;
+
+    radio_llcc68 = new (s_driver_mem.llcc68.bytes) LLCC68(create_module(true));
+    radio_llcc68->tcxoVoltage = RADIO_LLCC68_TCXO;
+    if (radio_llcc68->begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
+      radio_phy = (PhysicalLayer*)radio_llcc68;
+      lora_module = RADIO_MODULE_LLCC68;
+      apply_sx126x_tx_settings();
+      ESP_LOGI(TAG, "radio: LoRa LLCC68");
+      return true;
+    }
+    radio_llcc68 = nullptr;
   }
 
-  if (radio_llcc68.begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
-    radio_phy = (PhysicalLayer*)&radio_llcc68;
-    lora_module = RADIO_MODULE_LLCC68;
-    radio_phy->setOutputPower(22);
-    static_cast<SX126x*>(radio_phy)->setRegulatorDCDC();
-    ESP_LOGI(TAG, "radio: LoRa LLCC68");
-    return true;
-  }
-
-  if (radio_sx1262.begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
-    radio_phy = (PhysicalLayer*)&radio_sx1262;
+  radio_sx1262 = new (s_driver_mem.sx1262.bytes) SX1262(create_module(true));
+  radio_sx1262->tcxoVoltage = RADIO_SX1262_TCXO;
+  // The half of the antenna switch that is not DIO2; begin() keeps the setting.
+  if (BD_PIN_LORA_RXEN >= 0) radio_sx1262->setRfSwitchPins(BD_PIN_LORA_RXEN, RADIOLIB_NC);
+  if (radio_sx1262->begin(fanet_lora_config()) == RADIOLIB_ERR_NONE) {
+    radio_phy = (PhysicalLayer*)radio_sx1262;
     lora_module = RADIO_MODULE_SX1262;
-    radio_phy->setOutputPower(22);
-    static_cast<SX126x*>(radio_phy)->setRegulatorDCDC();
+    apply_sx126x_tx_settings();
     ESP_LOGI(TAG, "radio: LoRa SX1262");
     return true;
   }
 
+  radio_sx1262 = nullptr;
   radio_phy = nullptr;
   lora_module = RADIO_MODULE_NONE;
   return false;
@@ -272,30 +302,30 @@ void configure_lora_radio(bool fastMode) {
   // 1.5 ms at 500 kHz - has begun by then: the station only caught the
   // sensor's repeat of it a second later, on every chunk. Normal reception
   // keeps RC standby, it is what lets the chip idle at microamps.
-  if (lora_module == RADIO_MODULE_SX1262) radio_sx1262.setStandbyXOSC(fastMode);
-  if (lora_module == RADIO_MODULE_LLCC68) radio_llcc68.setStandbyXOSC(fastMode);
+  if (lora_module == RADIO_MODULE_SX1262) radio_sx1262->setStandbyXOSC(fastMode);
+  if (lora_module == RADIO_MODULE_LLCC68) radio_llcc68->setStandbyXOSC(fastMode);
 
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
-      radio_sx1276.setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
-      radio_sx1276.setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
-      radio_sx1276.setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
-      radio_sx1276.setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
-      radio_sx1276.setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
+      radio_sx1276->setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
+      radio_sx1276->setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
+      radio_sx1276->setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
+      radio_sx1276->setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
+      radio_sx1276->setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
       break;
     case RADIO_MODULE_LLCC68:
-      radio_llcc68.setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
-      radio_llcc68.setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
-      radio_llcc68.setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
-      radio_llcc68.setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
-      radio_llcc68.setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
+      radio_llcc68->setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
+      radio_llcc68->setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
+      radio_llcc68->setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
+      radio_llcc68->setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
+      radio_llcc68->setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
       break;
     case RADIO_MODULE_SX1262:
-      radio_sx1262.setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
-      radio_sx1262.setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
-      radio_sx1262.setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
-      radio_sx1262.setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
-      radio_sx1262.setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
+      radio_sx1262->setBandwidth(fastMode ? RADIOLIB_UNIT_KILO(OTA_GS_FAST_BW_KHZ) : FANET_BW_HZ);
+      radio_sx1262->setSpreadingFactor(fastMode ? OTA_GS_FAST_SF : 7);
+      radio_sx1262->setCodingRate(fastMode ? OTA_GS_FAST_CR : 5);
+      radio_sx1262->setSyncWord(fastMode ? OTA_GS_FAST_SYNCWORD : LORA_SYNCWORD);
+      radio_sx1262->setPreambleLength(fastMode ? OTA_GS_FAST_PREAMBLE : 12);
       break;
     default:
       break;
@@ -467,13 +497,13 @@ static void radio_apply_fsk_protocol(RadioMode mode) {
                                                      : FLARM_RAW_LEN;
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
-      radio_sx1276.fixedPacketLengthMode(rawLen);
+      radio_sx1276->fixedPacketLengthMode(rawLen);
       break;
     case RADIO_MODULE_LLCC68:
-      radio_llcc68.fixedPacketLengthMode(rawLen);
+      radio_llcc68->fixedPacketLengthMode(rawLen);
       break;
     case RADIO_MODULE_SX1262:
-      radio_sx1262.fixedPacketLengthMode(rawLen);
+      radio_sx1262->fixedPacketLengthMode(rawLen);
       break;
     default:
       break;
@@ -506,13 +536,13 @@ static bool radio_apply_mode(RadioMode mode) {
     int16_t st = RADIOLIB_ERR_UNKNOWN;
     switch (lora_module) {
       case RADIO_MODULE_SX1276:
-        st = radio_sx1276.begin(fanet_lora_config());
+        st = radio_sx1276->begin(fanet_lora_config());
         break;
       case RADIO_MODULE_LLCC68:
-        st = radio_llcc68.begin(fanet_lora_config());
+        st = radio_llcc68->begin(fanet_lora_config());
         break;
       case RADIO_MODULE_SX1262:
-        st = radio_sx1262.begin(fanet_lora_config());
+        st = radio_sx1262->begin(fanet_lora_config());
         break;
       default:
         return false;
@@ -523,8 +553,7 @@ static bool radio_apply_mode(RadioMode mode) {
     }
     irq_pin_restore();
     if (lora_module != RADIO_MODULE_SX1276) {
-      radio_phy->setOutputPower(22);
-      static_cast<SX126x*>(radio_phy)->setRegulatorDCDC();
+      apply_sx126x_tx_settings();
     }
     configure_lora_radio(false);  // resets radio_mode and restarts RX
     return true;
@@ -538,13 +567,13 @@ static bool radio_apply_mode(RadioMode mode) {
 
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
-      state = radio_sx1276.beginFSK(fsk_config(freq, true));
+      state = radio_sx1276->beginFSK(fsk_config(freq, true));
       break;
     case RADIO_MODULE_LLCC68:
-      state = radio_llcc68.beginFSK(fsk_config(freq, false));
+      state = radio_llcc68->beginFSK(fsk_config(freq, false));
       break;
     case RADIO_MODULE_SX1262:
-      state = radio_sx1262.beginFSK(fsk_config(freq, false));
+      state = radio_sx1262->beginFSK(fsk_config(freq, false));
       break;
     default:
       return false;
@@ -566,15 +595,15 @@ static bool radio_apply_mode(RadioMode mode) {
   // through the Manchester encoding.
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
-      radio_sx1276.setCRC(false);
+      radio_sx1276->setCRC(false);
       break;
     case RADIO_MODULE_LLCC68:
-      radio_llcc68.setCRC(0);
-      radio_llcc68.setWhitening(false);
+      radio_llcc68->setCRC(0);
+      radio_llcc68->setWhitening(false);
       break;
     case RADIO_MODULE_SX1262:
-      radio_sx1262.setCRC(0);
-      radio_sx1262.setWhitening(false);
+      radio_sx1262->setCRC(0);
+      radio_sx1262->setWhitening(false);
       break;
     default:
       break;
@@ -1155,8 +1184,7 @@ static bool ground_aprs_due(uint8_t vid, uint16_t addr) {
 // gates updates below -115 dBm, and stations on both versions run side by side,
 // so it stays the value it was. The SX127x reports the despread signal anyway.
 static float bd_radio_packet_rssi() {
-  Module* mod = lora_module == RADIO_MODULE_SX1262 ? s_mod_sx1262
-              : lora_module == RADIO_MODULE_LLCC68 ? s_mod_llcc68 : nullptr;
+  Module* mod = (lora_module == RADIO_MODULE_SX1262 || lora_module == RADIO_MODULE_LLCC68) ? s_module : nullptr;
   if (mod) {
     uint8_t status[3] = {0, 0, 0};  // RssiPkt, SnrPkt, SignalRssiPkt
     if (mod->SPIreadStream(RADIOLIB_SX126X_CMD_GET_PACKET_STATUS, status, 3) == RADIOLIB_ERR_NONE) {
@@ -1396,13 +1424,13 @@ static void sample_noise_floor() {
   float rssi = NAN;
   switch (lora_module) {
     case RADIO_MODULE_SX1276:
-      rssi = radio_sx1276.getRSSI(false, true);
+      rssi = radio_sx1276->getRSSI(false, true);
       break;
     case RADIO_MODULE_LLCC68:
-      rssi = radio_llcc68.getRSSI(false);
+      rssi = radio_llcc68->getRSSI(false);
       break;
     case RADIO_MODULE_SX1262:
-      rssi = radio_sx1262.getRSSI(false);
+      rssi = radio_sx1262->getRSSI(false);
       break;
     default:
       return;

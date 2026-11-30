@@ -49,10 +49,6 @@ extern PhysicalLayer* radio_phy;
 extern RadioModuleType lora_module;
 extern RadioMode radio_mode;
 
-extern SX1276 radio_sx1276;
-extern LLCC68 radio_llcc68;
-extern SX1262 radio_sx1262;
-
 bool init_lora_radio();
 void configure_lora_radio(bool fastMode);
 

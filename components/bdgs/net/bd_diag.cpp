@@ -15,6 +15,7 @@
 // ISRG Root X2. A failed HTTPS request skips the report; there is no fallback
 // to HTTP. All other requests of the station stay on HTTP.
 #include "bd_diag.h"
+#include "bd_board.h"
 
 #include <ArduinoJson.h>
 #include <math.h>
@@ -263,7 +264,7 @@ static String build_report() {
 
   doc["fw"] = fw_version;
   doc["fw_build"] = build_date_iso();
-  doc["board"] = CONFIG_BDGS_BOARD_NAME;
+  doc["board"] = g_bd_board.name;
   doc["radio"] = radio_name();
   doc["uptime_s"] = (uint32_t)(millis() / 1000);
   doc["reset_reason"] = reset_reason_id();

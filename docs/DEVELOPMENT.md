@@ -38,6 +38,17 @@ Board pins, the radio feature set and the power policy live in
 Defaults are the Heltec WiFi LoRa 32 V3 pin map; the C6 defaults are placeholders
 (see `main/Kconfig.projbuild`).
 
+The S3 image also runs on the **Seeed XIAO ESP32S3 + Wio-SX1262** kit and finds
+out at start which board it is on (`board/bd_board.cpp`): the chip package first
+(eFuse, no pin is touched), then the SX1262's version string on the XIAO's pins.
+Pins are fields of `g_bd_board`, so they are only valid after `bd_board_init()`;
+nothing may create a driver with them in a static constructor. It is not const
+because interrupt handlers read it while the flash cache is off. Detection can
+be overridden over serial: `GS_CONFIG:{"board":"xiao"}`, `"default"` or `"auto"`.
+Differences of the XIAO: no battery measurement, an antenna switch on GPIO38, USB
+straight to the ESP32. PSRAM stays unused: its pins are the Heltec's LED, VEXT
+and battery divider, and one image cannot have both.
+
 The web UI in `www/` is minified (Node, via `bundle/`) and gzipped by
 `scripts/build_www.py` into a LittleFS image that is flashed with the firmware.
 Without Node installed the files are only gzipped, not minified.
@@ -237,6 +248,7 @@ main/                 app_main + Kconfig (board pins, features, power)
 components/compat/    small Arduino compatibility layer (String, Serial,
                       Preferences, WiFiClient, HTTPClient, TimeLib)
 components/bdgs/
+  board/              board table and detection, LED, user button
   app/                boot sequence, task set-up, serial provisioning
   radio/              radio task, FANET/FLARM/ADS-L time sharing, receive paths
   protocols/          FLARM, ADS-L, Manchester decoders; geoid (FLARM and ADS-L

@@ -1,15 +1,163 @@
 #include "bd_board.h"
 
+#include <string.h>
+
 #include "Arduino.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
+#include "esp_efuse.h"
+#include "esp_efuse_table.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_rom_sys.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "soc/soc_caps.h"
 
 static const char* TAG = "board";
+
+// The Kconfig pin map: Heltec V3 on the S3.
+#define BD_BOARD_DEFAULT                                                                        \
+  {CONFIG_BDGS_BOARD_NAME,    CONFIG_BDGS_PIN_LORA_SCK,  CONFIG_BDGS_PIN_LORA_MISO,             \
+   CONFIG_BDGS_PIN_LORA_MOSI, CONFIG_BDGS_PIN_LORA_CS,   CONFIG_BDGS_PIN_LORA_RESET,            \
+   CONFIG_BDGS_PIN_LORA_DIO1, CONFIG_BDGS_PIN_LORA_BUSY, -1,                                    \
+   CONFIG_BDGS_PIN_LED,       CONFIG_BDGS_PIN_USER_BUTTON, CONFIG_BDGS_PIN_VEXT_CTRL,           \
+   CONFIG_BDGS_PIN_ADC_CTRL,  CONFIG_BDGS_PIN_ADC_BATTERY, false, false}
+
+BdBoard g_bd_board = BD_BOARD_DEFAULT;
+
+#if CONFIG_BDGS_DETECT_XIAO
+// Seeed XIAO ESP32S3 with the Wio-SX1262 on its board-to-board connector (the
+// ESP32S3 kit; the module of the nRF52840 kit is wired differently). Pins from
+// Meshtastic's seeed_xiao_s3 and MeshCore's xiao_s3_wio. The button pin is the
+// XIAO's user LED at the same time: pressing lights it. No battery measurement.
+static const BdBoard kXiaoWio = {"xiao_esp32s3_wio_sx1262", 7, 8, 9, 41, 42, 39, 40, 38, 48, 21, -1, -1, -1,
+                                 true, true};
+
+// Reads the version string of an SX126x over the given pins, bit by bit: this
+// runs before any driver exists, and nothing has to be taken down again when
+// there is no such chip.
+static bool sx126x_answers(const BdBoard& b) {
+  const gpio_num_t sck = (gpio_num_t)b.loraSck, miso = (gpio_num_t)b.loraMiso, mosi = (gpio_num_t)b.loraMosi,
+                   cs = (gpio_num_t)b.loraCs, reset = (gpio_num_t)b.loraReset, busy = (gpio_num_t)b.loraBusy;
+  const gpio_num_t outputs[] = {cs, reset, sck, mosi};
+  for (gpio_num_t pin : outputs) {
+    gpio_set_level(pin, pin == cs || pin == reset);
+    pinMode(pin, OUTPUT);
+    gpio_set_level(pin, pin == cs || pin == reset);
+  }
+  pinMode(miso, INPUT);
+  pinMode(busy, INPUT_PULLUP);  // without a chip it stays busy
+
+  bool found = false;
+  for (int attempt = 0; attempt < 3 && !found; attempt++) {
+    gpio_set_level(reset, 0);
+    esp_rom_delay_us(1000);
+    gpio_set_level(reset, 1);
+    esp_rom_delay_us(1000);
+    int waited = 0;
+    while (gpio_get_level(busy) && waited < 100) {
+      esp_rom_delay_us(200);
+      waited++;
+    }
+    if (gpio_get_level(busy)) continue;
+
+    // ReadRegister 0x0320: command, address, one status byte, then the data.
+    const uint8_t command[4] = {0x1D, 0x03, 0x20, 0x00};
+    char text[7] = {};
+    gpio_set_level(cs, 0);
+    esp_rom_delay_us(2);
+    for (int i = 0; i < 10; i++) {
+      const uint8_t out = i < 4 ? command[i] : 0;
+      uint8_t in = 0;
+      for (int bit = 7; bit >= 0; bit--) {
+        gpio_set_level(mosi, (out >> bit) & 1);
+        esp_rom_delay_us(1);
+        gpio_set_level(sck, 1);
+        in = (uint8_t)((in << 1) | gpio_get_level(miso));
+        esp_rom_delay_us(1);
+        gpio_set_level(sck, 0);
+      }
+      if (i >= 4) text[i - 4] = (char)in;
+    }
+    gpio_set_level(cs, 1);
+    found = strncmp(text, "SX126", 5) == 0;
+  }
+  if (!found) {
+    const gpio_num_t used[] = {sck, miso, mosi, cs, reset, busy};
+    for (gpio_num_t pin : used) gpio_reset_pin(pin);
+  }
+  return found;
+}
+
+// One image for all boards: which one is this?
+//
+// Trying pins is the last step, not the first: what is an input on one board is
+// an output on another (the XIAO has the radio's data output on GPIO8, where
+// the Heltec V3 has chip select; GPIO33-37 are its PSRAM, the Heltec's LED and
+// battery divider). The chip itself tells most of it, without touching a pin:
+// the XIAO has an ESP32-S3R8 with 8 MB of PSRAM and no flash in the package,
+// the Heltec V3 an ESP32-S3FN8 with flash and no PSRAM. Only a chip like the
+// XIAO's is then asked for the radio; a board of one's own with such a chip
+// and Heltec wiring does not answer there and keeps the default pin map.
+static bool is_xiao_wio() {
+  uint8_t psram = 0, flash = 0;
+  esp_efuse_read_field_blob(ESP_EFUSE_PSRAM_CAP, &psram, 2);
+  esp_efuse_read_field_blob(ESP_EFUSE_FLASH_CAP, &flash, 3);
+  const bool candidate = psram == 1 && flash == 0;
+  ESP_LOGI(TAG, "chip package: flash code %u, PSRAM code %u", flash, psram);
+  if (!candidate) return false;
+  return sx126x_answers(kXiaoWio);
+}
+
+static void read_override(char* out, size_t size) {
+  strlcpy(out, "auto", size);
+  nvs_handle_t nvs;
+  if (nvs_open("board", NVS_READONLY, &nvs) != ESP_OK) return;
+  size_t len = size;
+  if (nvs_get_str(nvs, "choice", out, &len) != ESP_OK) strlcpy(out, "auto", size);
+  nvs_close(nvs);
+}
+#endif
+
+bool bd_board_set_override(const char* choice) {
+  if (strcmp(choice, "auto") != 0 && strcmp(choice, "xiao") != 0 && strcmp(choice, "default") != 0) return false;
+  nvs_handle_t nvs;
+  if (nvs_open("board", NVS_READWRITE, &nvs) != ESP_OK) return false;
+  const bool ok = nvs_set_str(nvs, "choice", choice) == ESP_OK && nvs_commit(nvs) == ESP_OK;
+  nvs_close(nvs);
+  return ok;
+}
+
+static void detect_board() {
+#if CONFIG_BDGS_DETECT_XIAO
+  // Chip select may still be held from deep sleep, see
+  // bd_board_hold_for_deep_sleep().
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)kXiaoWio.loraCs);
+
+  char choice[12];
+  read_override(choice, sizeof(choice));
+  if (strcmp(choice, "auto") != 0) ESP_LOGW(TAG, "board set to \"%s\" by hand", choice);
+  const bool xiao = strcmp(choice, "xiao") == 0 || (strcmp(choice, "default") != 0 && is_xiao_wio());
+  if (xiao) g_bd_board = kXiaoWio;
+#endif
+}
+
+void bd_board_hold_for_deep_sleep(void) {
+#if CONFIG_BDGS_DETECT_XIAO
+  // Pins of the RTC domain keep what they had on the boards so far; the XIAO's
+  // chip select is not one of them and would float.
+  const gpio_num_t cs = (gpio_num_t)BD_PIN_LORA_CS;
+  if (BD_PIN_LORA_CS < 0 || rtc_gpio_is_valid_gpio(cs)) return;
+  gpio_set_level(cs, 1);
+  gpio_hold_en(cs);
+  gpio_deep_sleep_hold_en();
+#endif
+}
 static esp_timer_handle_t s_led_timer = nullptr;
 
 static void led_off_cb(void*) { bd_board_led(false); }
@@ -20,7 +168,9 @@ static void led_off_cb(void*) { bd_board_led(false); }
 // could switch it off - the station hangs in the interrupt until the watchdog
 // restarts it, which again keeps the GPIO state. Only a power cycle helped.
 static void disarm_level_interrupts() {
-  const int pins[] = {BD_PIN_USER_BUTTON, BD_PIN_LORA_DIO1};
+  const int pins[] = {BD_PIN_USER_BUTTON, BD_PIN_LORA_DIO1,
+                      // in case the board was set by hand before the restart
+                      CONFIG_BDGS_PIN_USER_BUTTON, CONFIG_BDGS_PIN_LORA_DIO1};
   for (int pin : pins) {
     if (pin < 0) continue;
     gpio_intr_disable((gpio_num_t)pin);
@@ -30,6 +180,7 @@ static void disarm_level_interrupts() {
 }
 
 void bd_board_init(void) {
+  detect_board();
   disarm_level_interrupts();
   if (BD_PIN_LED >= 0) {
     pinMode(BD_PIN_LED, OUTPUT);
@@ -55,7 +206,7 @@ void bd_board_init(void) {
     esp_timer_create(&args, &s_led_timer);
   }
 
-  ESP_LOGI(TAG, "board ready: uuid %04x, lora cs=%d irq=%d busy=%d", bd_board_uuid(),
+  ESP_LOGI(TAG, "board %s ready: uuid %04x, lora cs=%d irq=%d busy=%d", g_bd_board.name, bd_board_uuid(),
            BD_PIN_LORA_CS, BD_PIN_LORA_DIO1, BD_PIN_LORA_BUSY);
 }
 

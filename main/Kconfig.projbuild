@@ -5,6 +5,15 @@ menu "Breezedude GS board"
         default "heltec_wifi_lora_32_V3" if IDF_TARGET_ESP32S3
         default "esp32c6"
 
+    config BDGS_DETECT_XIAO
+        bool "Detect the Seeed XIAO ESP32S3 + Wio-SX1262 at start"
+        depends on IDF_TARGET_ESP32S3
+        default y
+        help
+            The same image then also runs on that board: the pin map below is
+            replaced when the chip is an ESP32-S3R8 and an SX126x answers on
+            the XIAO's pins. See components/bdgs/board/bd_board.cpp.
+
     comment "Pin map - defaults are Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262)"
 
     config BDGS_PIN_LORA_SCK

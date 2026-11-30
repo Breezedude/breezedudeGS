@@ -84,6 +84,8 @@ static void init_nvs() {
 // Replies: GS_CONFIG:OK, then GS_IP:<ip>        on success
 //          GS_CONFIG:OK, then GS_WIFI:FAIL:<r>  on failure
 //          GS_CONFIG:ERROR:<reason>             on parse error
+// GS_CONFIG:{"board":"xiao"|"default"|"auto"} overrides the board detection and
+// restarts the station (bd_board.h).
 static void handle_serial_line(const String& line) {
   if (!line.startsWith("GS_CONFIG:")) return;
 
@@ -92,6 +94,17 @@ static void handle_serial_line(const String& line) {
   if (deserializeJson(doc, json)) {
     Serial.println("GS_CONFIG:ERROR:json_parse_failed");
     return;
+  }
+
+  if (doc["board"].is<const char*>()) {
+    if (!bd_board_set_override(doc["board"])) {
+      Serial.println("GS_CONFIG:ERROR:unknown_board");
+      return;
+    }
+    Serial.println("GS_CONFIG:OK");
+    Serial.flush();
+    delay(200);
+    esp_restart();
   }
 
   bool changed = false;

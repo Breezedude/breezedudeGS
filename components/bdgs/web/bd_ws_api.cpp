@@ -8,6 +8,7 @@
 #include "bd_diag.h"
 #include "bd_fwstore.h"
 #include "bd_fwupdate.h"
+#include "bd_board.h"
 #include "bd_net.h"
 #include "bd_night.h"
 #include "bd_power.h"
@@ -552,6 +553,8 @@ void bd_ws_handle_command(int fd, const char* data, size_t len) {
       resp["mac"] = macText;
     }
     resp["radio"] = radio_module_text();
+    resp["board"] = g_bd_board.name;
+    resp["batterySense"] = BD_PIN_ADC_BATTERY >= 0;
     uint32_t storeTotal = 0, storeFree = 0;
     bd_fwstore_space(&storeTotal, &storeFree);
     resp["fwstore"]["total"] = storeTotal;

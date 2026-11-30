@@ -172,7 +172,7 @@ static float read_battery() {
 float getBatteryVoltage() { return s_filtered_voltage; }
 
 static void update_battery() {
-  if (!settings.batteryPowered) {
+  if (!settings.batteryPowered || BD_PIN_ADC_BATTERY < 0) {
     if (!isnan(s_filtered_voltage)) {
       s_filtered_voltage = NAN;
       s_measurement_settled = false;
@@ -248,6 +248,7 @@ static void enterDeepSleepForSeconds(uint64_t sleepSeconds, const String& reason
 
   esp_ota_mark_app_valid_cancel_rollback();
   esp_wifi_stop();
+  bd_board_hold_for_deep_sleep();
   esp_sleep_enable_timer_wakeup(sleepSeconds * 1000000ULL);
   esp_deep_sleep_start();
 }
