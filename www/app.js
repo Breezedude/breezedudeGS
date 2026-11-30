@@ -2855,9 +2855,16 @@ function onOtaProgress(p) {
       .forEach((id) => $(id).classList.remove('ok', 'bad'));
   } else if (p.phase === 'chunk') {
     if (!otaLive.active) {
+      // Opened or reconnected while a transfer is running: the packets before
+      // stay empty in the chart.
+      clearTimeout(otaLive.hideTimer);
       otaLive.active = true;
+      otaLive.chunks = [];
       $('otaLive').hidden = false;
+      $('otaLiveIdle').textContent = 'Transfer running';
+      $('otaLiveStatus').textContent = 'Transferring…';
     }
+    if (p.total) otaLive.total = Number(p.total);
     const seq = Number(p.seq) || 0;
     const c = {
       retries: Number(p.retries) || 0,

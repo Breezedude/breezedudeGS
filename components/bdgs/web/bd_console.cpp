@@ -120,7 +120,12 @@ void flarm_debug_print(const String& msg) {
   push_line("webconsole", msg, true);
 }
 
+// In every chunk message, not only in the start message: a page that was not
+// connected when the transfer started needs it to scale its chart.
+static uint32_t s_ota_total = 0;
+
 void ota_progress_start(uint32_t totalChunks) {
+  s_ota_total = totalChunks;
   if (!bd_ws_has_clients()) return;
   JsonDocument doc;
   JsonObject p = doc["ota_progress"].to<JsonObject>();
@@ -138,6 +143,7 @@ void ota_progress_chunk(uint16_t seq, uint8_t retries, float snr, uint8_t ackRes
   JsonObject p = doc["ota_progress"].to<JsonObject>();
   p["phase"] = "chunk";
   p["seq"] = seq;
+  p["total"] = s_ota_total;
   p["retries"] = retries;
   p["snr"] = snr;
   p["ackResends"] = ackResendCount;
