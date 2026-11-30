@@ -91,6 +91,9 @@ def main():
 
     heap = (layout['dram_end'] - sym['_heap_start']) + layout['extra_bytes'] + \
            (layout['rtc_end'] - sym['_rtc_force_fast_end'])
+    # What the data cache does not take of its 64 kB is heap (S3).
+    if config.get('CONFIG_ESP32S3_DATA_CACHE_32KB') == 'y':
+        heap += 0x8000
 
     stacks = {}
     for directory in budget.get('source_dirs', ['components', 'main']):

@@ -152,7 +152,9 @@ Rules that keep the numbers small and bounded:
   update does this for its backend calls.
 - **Code in flash.** FreeRTOS, heap, ring buffer and SPI master code is placed
   in flash (`sdkconfig.defaults`, "Code out of RAM"): 27 kB of heap. WiFi
-  keeps only its light-sleep path in RAM.
+  keeps only its light-sleep path in RAM. That needs the 32 kB instruction
+  cache (`sdkconfig.defaults.esp32s3`): with 16 kB, switching the radio took
+  longer than the FLARM/ADS-L windows allow.
 - **Bounded buffers.** TCP send buffer 3 segments, receive window 2, eight
   WiFi transmit buffers, five web server sockets, an 8 kB ring for live data.
   WiFi *receive* buffers are a count, not memory (each is as large as its

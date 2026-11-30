@@ -6,4 +6,11 @@ CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 # scales down to the 40 MHz XTAL between packets.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
 CONFIG_FREERTOS_UNICORE=n
-CONFIG_ESP32S3_DATA_CACHE_64KB=y
+# Cache: 32 kB each for instructions and data (was 16 and 64). With FreeRTOS,
+# WiFi and the SPI driver running from flash 16 kB of instruction cache were too
+# few: switching the radio between FANET and FLARM/ADS-L took 51-54 ms with
+# outliers to 84 (60 is what the windows allow), with 32 kB it takes 42-44, at
+# most 48. The data cache only serves constants, there is no PSRAM; what it does
+# not take goes to the heap: 16 kB more in sum.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_32KB=y
