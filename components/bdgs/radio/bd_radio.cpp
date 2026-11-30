@@ -241,9 +241,13 @@ static ConfigFSK_t fsk_config(uint32_t freqHz, bool sx127x) {
   return c;
 }
 
-// Transmit settings of the SX126x, after every begin().
+// Transmit settings of the SX126x, after every begin(). RadioLib's begin() sets
+// the power amplifier's current limit to 60 mA and setOutputPower() keeps it,
+// while +22 dBm takes about 118 mA: the limit capped the power. 140 mA is what
+// the chip itself chooses for its high-power amplifier.
 static void apply_sx126x_tx_settings() {
   radio_phy->setOutputPower(22);
+  static_cast<SX126x*>(radio_phy)->setCurrentLimit(140.0f);
   static_cast<SX126x*>(radio_phy)->setRegulatorDCDC();
 }
 
