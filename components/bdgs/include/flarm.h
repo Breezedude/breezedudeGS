@@ -48,9 +48,16 @@ bool flarm_check_crc(const uint8_t* payload);
 // position - the v7 format transmits only the low bits of latitude/longitude, so
 // the receiver position is required to reconstruct them. The transmit second is
 // part of the key schedule and only known approximately, so the neighbouring
-// seconds are tried; candidates further than 100 km away are rejected as
-// mis-decodes, mirroring GXAirCom's plausibility check.
+// seconds are tried. A wrong one is recognised by fields of the decrypted packet
+// (v6: parity and zero bits, v7: timestamp bits and the last byte) and by a
+// position further than 100 km away.
 bool flarm_decode_payload(const uint8_t* payload, float refLat, float refLon, time_t nowUtc, FlarmTarget* out);
+
+// For a packet that did not decode: looks up to ten minutes around nowUtc for a
+// time that decrypts it to something sensible. The result is the sender's clock
+// minus ours, to the second for v7, to 64 s for v6. A hint for debugging, not a
+// way to accept the packet: among so many keys a wrong one occasionally fits.
+bool flarm_find_clock_offset(const uint8_t* payload, float refLat, float refLon, time_t nowUtc, int32_t* offsetS);
 
 // Describes why the last flarm_decode_payload() call gave up, using the attempt
 // with the unmodified timestamp. Only meaningful directly after a failed call.

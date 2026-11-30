@@ -901,15 +901,26 @@ static void flarm_process_raw(const uint8_t* raw) {
     return;
   }
 
+  // A frame carries the second its slots belong to and goes out 0.4 to 1.2 s
+  // after that second began, so ours must not move on before 1.2 s either.
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  const time_t slotSecond = tv.tv_sec - (tv.tv_usec < 300000 ? 1 : 0);
+
   FlarmTarget target;
-  if (!flarm_decode_payload(payload, settings.latitude, settings.longitude, time(nullptr),
-                            &target)) {
+  if (!flarm_decode_payload(payload, settings.latitude, settings.longitude, slotSecond, &target)) {
     flarm_decode_fail++;
     bd_stats_fsk_error();
     if (flarm_verbose_ws) {
       flarm_debug_print(String("FLARM decode failed: ") +
                         (flarm_debug_note[0] ? flarm_debug_note
                                              : "no matching timestamp in +/-2 s"));
+      int32_t offsetS = 0;
+      if (flarm_find_clock_offset(payload, settings.latitude, settings.longitude, slotSecond,
+                                  &offsetS)) {
+        flarm_debug_print(String("FLARM: would decode with the sender's clock ") +
+                          (offsetS >= 0 ? "+" : "") + offsetS + " s off ours");
+      }
     }
     return;
   }

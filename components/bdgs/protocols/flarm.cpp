@@ -380,13 +380,25 @@ static bool decode_v7(uint8_t* pktBuf, float refLat, float refLon, uint32_t time
   wpkt[4] ^= key_v7[2];
   wpkt[5] ^= key_v7[3];
 
-  // Fields that are constant in every valid packet - the cheapest way to tell a
-  // successful decode from a wrong timestamp guess. A hand-written encoder that
-  // leaves these at zero fails here, so report all of them at once.
+  // Constant in every valid packet. A hand-written encoder that leaves these at
+  // zero fails here, so report all of them at once. They are not encrypted and
+  // therefore say nothing about the timestamp; that is checked below.
   if (pkt->_unk1 != 0 || pkt->_unk2 != 0 || pkt->_unk3 != 3 ||
       pkt->_unk4 != 0 || pkt->_unk5 != 3 || pkt->_unk6 != 0) {
     note("v7 constants _unk1..6=%u,%u,%u,%u,%u,%u (want 0,0,3,0,3,0)",
          pkt->_unk1, pkt->_unk2, pkt->_unk3, pkt->_unk4, pkt->_unk5, pkt->_unk6);
+    return false;
+  }
+
+  // Was this the right key? The key changes little from one 16 s block to the
+  // next: decrypted with the neighbouring one, every fifth packet lands within
+  // 100 km, often with the right latitude and altitude next to a wrong
+  // longitude. The low timestamp bits alone do not catch that either (a quarter
+  // of the wrong keys leave them intact), the last byte does: it is zero in
+  // every valid packet seen so far. SoftRF relies on the same two checks.
+  if (pkt->tstamp != (timestamp & 0x0F) || pkt->_unk10 != 0) {
+    note("v7: not decrypted with this time: tstamp=%u (want %u), last byte=%02X (want 00)",
+         pkt->tstamp, (unsigned)(timestamp & 0x0F), pkt->_unk10);
     return false;
   }
 
@@ -406,7 +418,8 @@ static bool decode_v7(uint8_t* pktBuf, float refLat, float refLon, uint32_t time
   lat = ((lat + round_lat) * 52);
   out->lat = (float)lat / 1e7f;
 
-  int ilat = (int)fabsf(out->lat);
+  // From the integer: as a float 47.9999999 would become 48.
+  int ilat = abs(lat) / 10000000;
   if (ilat > 89) ilat = 89;
   int32_t lon_div = (ilat < 14) ? 52 : lon_div_table[ilat - 14];
 
@@ -453,7 +466,7 @@ bool flarm_decode_payload(const uint8_t* payload, float refLat, float refLon, ti
 
     if (!ok) continue;
 
-    // A wrong timestamp usually still passes the field checks but throws the
+    // What little passes the field checks with a wrong timestamp mostly has a
     // position far off, so treat distant targets as a failed decode.
     int km = distance(refLat, refLon, out->lat, out->lon);
     if (km > 100) {
@@ -468,5 +481,39 @@ bool flarm_decode_payload(const uint8_t* payload, float refLat, float refLon, ti
     return true;
   }
 
+  return false;
+}
+
+bool flarm_find_clock_offset(const uint8_t* payload, float refLat, float refLon, time_t nowUtc, int32_t* offsetS) {
+  const uint8_t type = payload[3] & 0x0F;
+  if (type != 0 && type != 2) return false;
+
+  // Key blocks, nearest first: 16 s for v7, 64 s for v6.
+  const int32_t blockS = (type == 2) ? 16 : 64;
+  const int32_t maxS = 600;
+  for (int32_t d = 0; d <= maxS; d += blockS) {
+    for (int sign = 1; sign >= -1; sign -= 2) {
+      if (d == 0 && sign < 0) continue;
+      const uint32_t block = (uint32_t)(nowUtc + sign * d) & ~(uint32_t)(blockS - 1);
+
+      // Within a v7 block the packet itself says which second it was sent in.
+      for (uint32_t s = 0; s < (type == 2 ? 16u : 1u); s++) {
+        uint32_t aligned[FLARM_PAYLOAD_LEN / 4 + 1];
+        uint8_t* work = (uint8_t*)aligned;
+        memcpy(work, payload, FLARM_PAYLOAD_LEN);
+        FlarmTarget t;
+        const bool ok = (type == 2) ? decode_v7(work, refLat, refLon, block + s, &t)
+                                    : decode_v6(work, refLat, refLon, block + s, &t);
+        if (!ok) continue;
+        // Stricter than a normal decode, as so many keys are tried.
+        if (t.speed > 400 || fabsf(t.climb) > 20 || t.course > 360 || t.altitude < -200 ||
+            t.altitude > 6000 || distance(refLat, refLon, t.lat, t.lon) > 50) {
+          continue;
+        }
+        *offsetS = (int32_t)(block + s - (uint32_t)nowUtc);
+        return true;
+      }
+    }
+  }
   return false;
 }
