@@ -239,7 +239,8 @@ components/compat/    small Arduino compatibility layer (String, Serial,
 components/bdgs/
   app/                boot sequence, task set-up, serial provisioning
   radio/              radio task, FANET/FLARM/ADS-L time sharing, receive paths
-  protocols/          FLARM, ADS-L, Manchester decoders (unchanged)
+  protocols/          FLARM, ADS-L, Manchester decoders; geoid (FLARM and ADS-L
+                      altitudes are above the ellipsoid, published above sea level)
   core/               data model and station stores (unchanged)
   aprs/               OGN uplink (unchanged)
   net/                WiFi, SNTP, captive DNS, outbound HTTP queue

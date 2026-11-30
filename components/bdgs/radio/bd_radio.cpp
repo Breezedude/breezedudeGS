@@ -28,6 +28,7 @@
 #include "esp_timer.h"
 #include "fanet_sched.h"
 #include "flarm.h"
+#include "geoid.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -935,7 +936,7 @@ static void flarm_process_raw(const uint8_t* raw) {
   td.timestamp = time(nullptr);
   td.lat = target.lat;
   td.lon = target.lon;
-  td.alt = target.altitude;
+  td.alt = target.altitude - geoid_separation(target.lat, target.lon);  // above sea level
   td.hdop = 0;
   td.aircraftType = flarm_to_fanet_acft(target.aircraftType);
   td.adressType = flarm_origin_prefix(target.addrType);
@@ -1043,7 +1044,7 @@ static void adsl_process_raw(const uint8_t* raw) {
   td.timestamp = time(nullptr);
   td.lat = target.lat;
   td.lon = target.lon;
-  td.alt = target.altitude;
+  td.alt = target.altitude - geoid_separation(target.lat, target.lon);  // above sea level
   td.hdop = 0;
   td.aircraftType = adsl_to_fanet_acft(target.aircraftCat);
   td.adressType = adsl_origin_prefix(target.addrTable);

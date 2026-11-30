@@ -25,7 +25,7 @@ struct FlarmTarget {
   uint8_t  aircraftType; // raw FLARM aircraft type (0..15), as OGN expects it
   float    lat;
   float    lon;
-  float    altitude;     // m, WGS84 ellipsoid minus geoid separation
+  float    altitude;     // m above the WGS84 ellipsoid, see geoid.h
   float    speed;        // km/h
   float    climb;        // m/s
   float    course;       // degrees

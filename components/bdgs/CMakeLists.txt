@@ -12,6 +12,7 @@ idf_component_register(
         "protocols/flarm.cpp"
         "protocols/adsl.cpp"
         "protocols/manchester.cpp"
+        "protocols/geoid.cpp"
         "radio/bd_radio.cpp"
         "radio/bd_night.cpp"
         "radio/fanet_sched.cpp"
