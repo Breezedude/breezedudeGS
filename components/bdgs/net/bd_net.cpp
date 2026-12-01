@@ -204,6 +204,7 @@ static bool forward_queue_pop(ForwardQueueItem* out) {
 }
 
 static void run_handed_over_call();
+static bool handed_over_call_waiting();
 
 static void process_forward_queue() {
   if (!bd_net_sta_connected()) return;
@@ -239,7 +240,7 @@ static void process_forward_queue() {
     // Into the web console as well, but only when the state changes - a dead
     // uplink would otherwise repeat the line for every packet.
     const bool ok = code >= 200 && code < 300;
-    bd_diag_note_upload(ok);
+    bd_diag_note_upload(code);
     const bool wasOk = s_last_forward_code >= 200 && s_last_forward_code < 300;
     if (!ok && (wasOk || s_last_forward_code == 0)) {
       webconsole_print(code <= 0 ? String("Breezedude upload failed: no response (") + code + ")"
@@ -366,6 +367,11 @@ void bd_net_request_ap_restart() {
 #define NTP_ANSWER_TIMEOUT_MS 400
 #define NTP_GOOD_DELAY_US 30000       // good enough to stop asking
 #define NTP_MAX_DELAY_US 200000       // worse than this does not move the clock
+// ... unless the clock has run on its own for so long that it is likely to be
+// further off than the answer: an answer is wrong by half its delay at most,
+// the clock by about 300 ppm of the time since it was set (light sleep).
+#define NTP_DRIFT_PPM 300
+#define NTP_ADDRESS_MAX_AGE_MS (60UL * 60UL * 1000UL)
 #define NTP_EPOCH_OFFSET 2208988800UL  // 1900 to 1970
 
 static bool s_ntp_wanted = false;  // an address was obtained
@@ -452,15 +458,23 @@ static void ntp_set_clock(int64_t offsetUs, int64_t delayUs, int answers) {
   s_ntp_set = true;
 }
 
-// Net task. Blocks for a second or two.
+// Net task. Blocks for a second or two; gives up when another task hands over
+// a call (a sensor waits for the answer to its update announcement).
 static bool ntp_sync() {
-  struct addrinfo hints = {};
-  hints.ai_family = AF_INET;
-  hints.ai_socktype = SOCK_DGRAM;
-  struct addrinfo* found = nullptr;
-  if (getaddrinfo(ntpServer, "123", &hints, &found) != 0 || !found) return false;
-  struct sockaddr_in server = *(const struct sockaddr_in*)found->ai_addr;
-  freeaddrinfo(found);
+  // The name lookup can take seconds, so the address is kept for an hour or
+  // until it does not answer.
+  static struct sockaddr_in server = {};
+  static uint32_t serverSinceMs = 0;
+  if (!server.sin_port || millis() - serverSinceMs >= NTP_ADDRESS_MAX_AGE_MS) {
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo* found = nullptr;
+    if (getaddrinfo(ntpServer, "123", &hints, &found) != 0 || !found) return false;
+    server = *(const struct sockaddr_in*)found->ai_addr;
+    freeaddrinfo(found);
+    serverSinceMs = millis();
+  }
 
   const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (sock < 0) return false;
@@ -475,7 +489,12 @@ static bool ntp_sync() {
   int answers = 0, missed = 0;
   int64_t pauseUs = 20000;
   int64_t aimUs = 70000;  // how long before the next wake-up to ask
+  bool interrupted = false;
   for (int i = 0; i < NTP_REQUESTS && missed < 3; i++) {
+    if (handed_over_call_waiting() || ota_gs_busy()) {
+      interrupted = true;
+      break;
+    }
     int64_t offset, delayUs;
     if (ntp_ask(sock, &server, &offset, &delayUs)) {
       ESP_LOGD(TAG, "ntp answer after %u us, pause before %u us", (unsigned)delayUs, (unsigned)pauseUs);
@@ -498,11 +517,21 @@ static bool ntp_sync() {
   bd_net_bulk_transfer(false);
   close(sock);
 
-  // A wrong time is worse than an old one, except when there is none yet.
-  if (!answers || (s_ntp_set && bestDelay > NTP_MAX_DELAY_US)) {
-    portENTER_CRITICAL(&s_ntp_mux);
-    s_ntp.rejected++;
-    portEXIT_CRITICAL(&s_ntp_mux);
+  if (!answers && !interrupted) server.sin_port = 0;  // look the name up again
+
+  // A wrong time is worse than an old one, except when there is none yet or
+  // the old one has drifted further than the answer can be wrong.
+  int64_t maxDelay = NTP_MAX_DELAY_US;
+  if (s_ntp_set) {
+    const int64_t driftUs = (esp_timer_get_time() - s_ntp_prev_mono_us) / 1000000LL * NTP_DRIFT_PPM;
+    if (2 * driftUs > maxDelay) maxDelay = 2 * driftUs;
+  }
+  if (!answers || (s_ntp_set && bestDelay > maxDelay)) {
+    if (!interrupted) {
+      portENTER_CRITICAL(&s_ntp_mux);
+      s_ntp.rejected++;
+      portEXIT_CRITICAL(&s_ntp_mux);
+    }
     return false;
   }
   ntp_set_clock(bestOffset, bestDelay, answers);
@@ -1098,6 +1127,8 @@ bool bd_net_call(void (*fn)(void*), void* arg, uint32_t startTimeoutMs) {
   xSemaphoreGive(s_call_callers);
   return ran;
 }
+
+static bool handed_over_call_waiting() { return s_call_state == CALL_QUEUED; }
 
 // Net task, between its own jobs.
 static void run_handed_over_call() {

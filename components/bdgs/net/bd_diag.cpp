@@ -18,6 +18,7 @@
 #include "bd_board.h"
 
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
 #include <math.h>
 #include <string.h>
 #include <sys/time.h>
@@ -75,6 +76,9 @@ static StationHeard s_stations[kMaxStations];
 static int s_station_count = 0;
 static uint32_t s_weather_rx = 0, s_hwinfo_rx = 0, s_tracking_rx = 0;
 static uint32_t s_uploads_ok = 0, s_uploads_failed = 0, s_queue_dropped = 0;
+// Why uploads failed: no connection (name lookup, TCP, TLS), sending broke
+// off, no answer in time, or an answer that was not a 2xx.
+static uint32_t s_upload_no_connect = 0, s_upload_send = 0, s_upload_no_answer = 0, s_upload_status = 0;
 static uint32_t s_reconnects = 0;
 static bool s_connected_once = false;
 
@@ -162,9 +166,17 @@ void bd_diag_note_packet(uint8_t vid, uint16_t addr, uint8_t type, float rssi, f
   portEXIT_CRITICAL(&s_mux);
 }
 
-void bd_diag_note_upload(bool ok) {
+void bd_diag_note_upload(int code) {
   portENTER_CRITICAL(&s_mux);
-  (ok ? s_uploads_ok : s_uploads_failed)++;
+  if (code >= 200 && code < 300) {
+    s_uploads_ok++;
+  } else {
+    s_uploads_failed++;
+    if (code > 0) s_upload_status++;
+    else if (code == HTTPC_ERROR_READ_TIMEOUT) s_upload_no_answer++;
+    else if (code == HTTPC_ERROR_SEND_PAYLOAD_FAILED) s_upload_send++;
+    else s_upload_no_connect++;
+  }
   portEXIT_CRITICAL(&s_mux);
 }
 
@@ -323,6 +335,8 @@ static String build_report() {
   portENTER_CRITICAL(&s_mux);
   const uint32_t weather = s_weather_rx, hwinfo = s_hwinfo_rx, tracking = s_tracking_rx;
   const uint32_t ok = s_uploads_ok, failed = s_uploads_failed, dropped = s_queue_dropped;
+  const uint32_t noConnect = s_upload_no_connect, sendFailed = s_upload_send;
+  const uint32_t noAnswer = s_upload_no_answer, badStatus = s_upload_status;
   const int count = s_station_count;
   StationHeard heard[kMaxStations];
   memcpy(heard, s_stations, sizeof(StationHeard) * count);
@@ -336,6 +350,13 @@ static String build_report() {
   if (settings.receiveFlarm && settings.receiveAdsl) counters["fsk_unmatched"] = fsk_unmatched;
   counters["uploads_ok"] = ok;
   counters["uploads_failed"] = failed;
+  if (failed) {
+    JsonObject why = counters["upload_errors"].to<JsonObject>();
+    why["no_connect"] = noConnect;
+    why["send"] = sendFailed;
+    why["no_answer"] = noAnswer;
+    why["status"] = badStatus;
+  }
   counters["queue_dropped"] = dropped;
   for (int i = 0; i < count; i++) {
     JsonObject s = stations.add<JsonObject>();

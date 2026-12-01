@@ -24,6 +24,11 @@
 #define HTTP_CODE_NOT_FOUND 404
 #define HTTP_CODE_INTERNAL_SERVER_ERROR 500
 
+// Returned instead of a status when there was no answer (Arduino's values).
+#define HTTPC_ERROR_CONNECTION_REFUSED (-1)  // name lookup, TCP or TLS connect
+#define HTTPC_ERROR_SEND_PAYLOAD_FAILED (-3)
+#define HTTPC_ERROR_READ_TIMEOUT (-11)       // request sent, no answer in time
+
 typedef enum {
   HTTPC_DISABLE_FOLLOW_REDIRECTS,
   HTTPC_STRICT_FOLLOW_REDIRECTS,

@@ -124,12 +124,17 @@ int HTTPClient::request(esp_http_client_method_t method, const uint8_t* body, si
       if (written < 0 || (size_t)written != body_len) {
         ESP_LOGW(TAG, "write body failed (%d of %u)", written, (unsigned)body_len);
         closeHandle();
-        return -1;
+        return HTTPC_ERROR_SEND_PAYLOAD_FAILED;
       }
     }
 
     content_length_ = esp_http_client_fetch_headers(handle_);
     int status = esp_http_client_get_status_code(handle_);
+    if (status <= 0) {
+      ESP_LOGW(TAG, "no answer from %s", url_.c_str());
+      closeHandle();
+      return HTTPC_ERROR_READ_TIMEOUT;
+    }
 
     const bool is_redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
     if (is_redirect && follow_ != HTTPC_DISABLE_FOLLOW_REDIRECTS && redirect < MAX_REDIRECTS) {

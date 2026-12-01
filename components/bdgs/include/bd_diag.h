@@ -27,7 +27,8 @@ void bd_diag_begin();
 void bd_diag_note_packet(uint8_t vid, uint16_t addr, uint8_t type, float rssi, float snr);
 void bd_diag_note_flarm();
 void bd_diag_note_adsl();
-void bd_diag_note_upload(bool ok);
+// code: the HTTP status, or what HTTPClient returned instead of one.
+void bd_diag_note_upload(int code);
 void bd_diag_note_queue_dropped();
 void bd_diag_note_wifi_reconnect();
 // A firmware update that the bootloader rolled back; sent with every report.
