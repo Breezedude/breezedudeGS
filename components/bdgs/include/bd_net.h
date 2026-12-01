@@ -54,6 +54,10 @@ struct BdNtpStats {
   int32_t lastDriftPpm;
   int32_t maxCorrectionMs;    // largest absolute correction since boot
   uint32_t intervalS;         // configured sync interval
+  uint32_t lastDelayMs;       // network time of the answer used; its error is at most half
+  uint32_t maxDelayMs;
+  uint32_t lastAnswers;       // answers the best one was picked from
+  uint32_t rejected;          // attempts without an answer good enough
 };
 void bd_net_ntp_stats(BdNtpStats* out);
 

@@ -3,6 +3,7 @@
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
+#include <lwip/netdb.h>
 #include <lwip/sockets.h>
 #include <lwip/tcpip.h>
 #include <lwip/udp.h>
@@ -16,8 +17,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
-#include "esp_netif_sntp.h"
-#include "esp_sntp.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -62,7 +62,6 @@ static bool s_ap_active = false;
 static volatile bool s_scan_busy = false;
 static volatile bool s_scan_requested = false;
 static uint32_t s_scan_started_ms = 0;
-static bool s_sntp_started = false;
 static uint32_t s_last_attempt_ms = 0;
 static int s_connect_errors = 0;
 static TaskHandle_t s_net_task = nullptr;
@@ -97,9 +96,6 @@ static wifi_ps_type_t idle_power_save() {
   return (s_weak_link && !settings.batteryPowered) ? WIFI_PS_MIN_MODEM : WIFI_PS_MAX_MODEM;
 }
 
-// Set while an NTP request is out, see ntp_request().
-static volatile bool s_ntp_exact = false;
-
 // The one place the power save mode is chosen.
 //
 // Transfers (bd_net_bulk_transfer) wake for every beacon instead of every
@@ -111,18 +107,8 @@ static volatile bool s_ntp_exact = false;
 // back on or up to two minutes. In a power save mode the station fetches what
 // the access point holds for it at every beacon, so the two cannot disagree
 // about who is listening.
-//
-// Only an NTP request still runs without power save, for the few seconds until
-// its answer: the delay of a beacon interval would go straight into the clock.
-// A request that hits the failure above times out and is repeated.
 static void apply_power_save() {
-  wifi_ps_type_t mode = idle_power_save();
-  if (s_ntp_exact) {
-    mode = WIFI_PS_NONE;
-  } else if (s_bulk_transfers > 0) {
-    mode = WIFI_PS_MIN_MODEM;
-  }
-  esp_wifi_set_ps(mode);
+  esp_wifi_set_ps(s_bulk_transfers > 0 ? WIFI_PS_MIN_MODEM : idle_power_save());
 }
 
 // Settings the driver forgets on esp_wifi_stop().
@@ -353,7 +339,7 @@ void bd_net_request_ap_restart() {
   if (s_net_task) xTaskNotifyGive(s_net_task);
 }
 
-// --- SNTP -------------------------------------------------------------------
+// --- NTP --------------------------------------------------------------------
 // The FLARM/ADS-L windows need the UTC second to some tens of milliseconds.
 // NTP over WiFi gets that, but between syncs the clock runs on its own - in
 // light sleep on the internal RC oscillator (no 32 kHz crystal on these
@@ -361,38 +347,92 @@ void bd_net_request_ap_restart() {
 // could add up to more than the 60 ms guard of the windows, so it syncs every
 // five minutes and records how far each sync had to move the clock.
 //
-// With WiFi modem sleep the access point holds the NTP answer until the
-// station next wakes, up to a listen interval (about a second), and lwIP takes
-// the server's time without correcting for the delay: the first measurement
-// on Prutting2 moved the clock by 716 ms. So the station sends each request
-// itself and switches power save off until the answer is in.
-#define SNTP_INTERVAL_MS (5UL * 60UL * 1000UL)
-// lwIP's own timer, only a fallback: every request of ours restarts it.
-#define SNTP_LWIP_FALLBACK_MS (15UL * 60UL * 1000UL)
-// Power save stays off at most this long when no answer comes.
-#define SNTP_ANSWER_TIMEOUT_MS 4000UL
+// A client of our own instead of lwIP's, which takes the server's time without
+// the way back: with WiFi modem sleep the access point holds an answer until
+// the station next wakes. Switching power save off for the request did not
+// help reliably - lwIP waits 0 to 5 s at random before it sends one, so every
+// fifth went out after power save was back on and set the clock up to 1.2 s
+// wrong - and switching it off has cut the station off the network before.
+//
+// So: several requests in a row, each with the time it took, and the answer
+// with the shortest way counts. Half of its delay is the largest error it can
+// have. In modem sleep an answer arrives when the station wakes for a beacon
+// (every 100 or 200 ms, by the access point's DTIM period); pause plus delay of
+// one request is that rhythm, so the next one is timed to go out shortly before
+// the station wakes again.
+#define NTP_INTERVAL_MS (5UL * 60UL * 1000UL)
+#define NTP_RETRY_MS 30000UL          // no usable answer
+#define NTP_REQUESTS 8                // at most, in one go
+#define NTP_ANSWER_TIMEOUT_MS 400
+#define NTP_GOOD_DELAY_US 30000       // good enough to stop asking
+#define NTP_MAX_DELAY_US 200000       // worse than this does not move the clock
+#define NTP_EPOCH_OFFSET 2208988800UL  // 1900 to 1970
 
-void bd_net_bulk_transfer(bool active);
+static bool s_ntp_wanted = false;  // an address was obtained
+static bool s_ntp_set = false;     // the clock was set since boot
+static uint32_t s_ntp_next_ms = 0;
 
-static bool s_ntp_pending = false;           // net task only
-static uint32_t s_ntp_request_ms = 0;
-static volatile bool s_ntp_answered = false;  // set by the SNTP callback
-
-static volatile int64_t s_ntp_prev_us = 0;       // NTP time at the previous sync, us
-static volatile int64_t s_ntp_prev_mono_us = 0;  // esp_timer_get_time() then
+static int64_t s_ntp_prev_us = 0;       // UTC at the previous sync, us
+static int64_t s_ntp_prev_mono_us = 0;  // esp_timer_get_time() then
 static BdNtpStats s_ntp = {};
 static portMUX_TYPE s_ntp_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// Called right after the new time is set. esp_timer_get_time() is not touched
-// by setting the clock, so the previous sync plus the timer's progress is the
-// time the clock showed just before; the difference is what this sync changed.
-static void on_sntp_sync(struct timeval* tv) {
+static int64_t ntp_to_us(const uint8_t* p) {
+  const uint32_t sec = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+  const uint32_t frac = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 8) | p[7];
+  // The 32 bit seconds start over in 2036; anything before 2020 is after that.
+  int64_t unixSec = (int64_t)sec - NTP_EPOCH_OFFSET;
+  if (unixSec < 1577836800LL) unixSec += 4294967296LL;
+  return unixSec * 1000000LL + (int64_t)(((uint64_t)frac * 1000000ULL) >> 32);
+}
+
+// One request. On success *offsetUs is UTC minus esp_timer_get_time() and
+// *delayUs the time spent on the network, both ways.
+static bool ntp_ask(int sock, const struct sockaddr_in* server, int64_t* offsetUs, int64_t* delayUs) {
+  uint8_t packet[48] = {};
+  packet[0] = 0x23;  // version 4, client
+  // The server returns this field; a random value ties the answer to the request.
+  uint32_t token[2] = {esp_random(), esp_random()};
+  memcpy(&packet[40], token, sizeof(token));
+
+  const int64_t sent = esp_timer_get_time();
+  if (sendto(sock, packet, sizeof(packet), 0, (const struct sockaddr*)server, sizeof(*server)) != (int)sizeof(packet)) {
+    return false;
+  }
+  for (;;) {
+    uint8_t answer[68];
+    const int n = recv(sock, answer, sizeof(answer), 0);
+    const int64_t received = esp_timer_get_time();
+    if (n < 0) return false;
+    if (n >= 48 && memcmp(&answer[24], token, sizeof(token)) == 0) {
+      const uint8_t leap = answer[0] >> 6, mode = answer[0] & 7, stratum = answer[1];
+      if (mode != 4 || leap == 3 || stratum == 0 || stratum > 15) return false;
+      const int64_t serverIn = ntp_to_us(&answer[32]);
+      const int64_t serverOut = ntp_to_us(&answer[40]);
+      *delayUs = (received - sent) - (serverOut - serverIn);
+      if (*delayUs < 0) *delayUs = 0;
+      *offsetUs = (serverIn + serverOut) / 2 - (sent + received) / 2;
+      return true;
+    }
+    // A late answer to the request before.
+    if (received - sent > NTP_ANSWER_TIMEOUT_MS * 1000LL) return false;
+  }
+}
+
+static void ntp_set_clock(int64_t offsetUs, int64_t delayUs, int answers) {
   const int64_t mono = esp_timer_get_time();
-  const int64_t ntp = (int64_t)tv->tv_sec * 1000000LL + tv->tv_usec;
+  const int64_t utc = mono + offsetUs;
+  struct timeval tv = {};
+  tv.tv_sec = (time_t)(utc / 1000000LL);
+  tv.tv_usec = (suseconds_t)(utc % 1000000LL);
+  settimeofday(&tv, nullptr);
+
+  // The previous sync plus the timer's progress is the time the clock showed
+  // just before; the difference is what this sync changed.
   portENTER_CRITICAL(&s_ntp_mux);
   if (s_ntp_prev_us) {
     const int64_t elapsed = mono - s_ntp_prev_mono_us;
-    const int64_t correction = ntp - (s_ntp_prev_us + elapsed);
+    const int64_t correction = utc - (s_ntp_prev_us + elapsed);
     s_ntp.lastCorrectionMs = (int32_t)(correction / 1000);
     s_ntp.lastIntervalS = (uint32_t)(elapsed / 1000000);
     s_ntp.lastDriftPpm = elapsed > 0 ? (int32_t)(correction * 1000000LL / elapsed) : 0;
@@ -400,39 +440,81 @@ static void on_sntp_sync(struct timeval* tv) {
     if (absMs > s_ntp.maxCorrectionMs) s_ntp.maxCorrectionMs = absMs;
     s_ntp.measured++;
   }
-  s_ntp_prev_us = ntp;
+  s_ntp_prev_us = utc;
   s_ntp_prev_mono_us = mono;
   s_ntp.syncs++;
-  s_ntp.lastSync = (uint32_t)tv->tv_sec;
+  s_ntp.lastSync = (uint32_t)tv.tv_sec;
+  s_ntp.lastDelayMs = (uint32_t)(delayUs / 1000);
+  if (s_ntp.lastDelayMs > s_ntp.maxDelayMs) s_ntp.maxDelayMs = s_ntp.lastDelayMs;
+  s_ntp.lastAnswers = (uint32_t)answers;
   portEXIT_CRITICAL(&s_ntp_mux);
-  s_ntp_answered = true;
-  if (s_net_task) xTaskNotifyGive(s_net_task);
+  if (!s_ntp_set) ESP_LOGI(TAG, "clock set by %s, delay %u ms", ntpServer, (unsigned)(delayUs / 1000));
+  s_ntp_set = true;
 }
 
-// Power save off, then a request right away; ntp_tick() switches it back.
-static void ntp_request(bool restart) {
-  if (s_ntp_pending) return;
-  s_ntp_exact = true;
-  apply_power_save();
-  s_ntp_pending = true;
-  s_ntp_answered = false;
-  s_ntp_request_ms = millis();
-  if (restart) esp_sntp_restart();
-}
+// Net task. Blocks for a second or two.
+static bool ntp_sync() {
+  struct addrinfo hints = {};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  struct addrinfo* found = nullptr;
+  if (getaddrinfo(ntpServer, "123", &hints, &found) != 0 || !found) return false;
+  struct sockaddr_in server = *(const struct sockaddr_in*)found->ai_addr;
+  freeaddrinfo(found);
 
-// Net task: ends a request once answered or timed out, starts the next one
-// every SNTP_INTERVAL_MS while connected.
-static void ntp_tick() {
-  if (!s_sntp_started) return;
-  if (s_ntp_pending) {
-    if (s_ntp_answered || millis() - s_ntp_request_ms >= SNTP_ANSWER_TIMEOUT_MS) {
-      s_ntp_pending = false;
-      s_ntp_exact = false;
-      apply_power_save();
+  const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock < 0) return false;
+  struct timeval timeout = {};
+  timeout.tv_usec = NTP_ANSWER_TIMEOUT_MS * 1000;
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  // Only answers from the server asked.
+  connect(sock, (const struct sockaddr*)&server, sizeof(server));
+
+  bd_net_bulk_transfer(true);
+  int64_t bestOffset = 0, bestDelay = INT64_MAX;
+  int answers = 0, missed = 0;
+  int64_t pauseUs = 20000;
+  int64_t aimUs = 70000;  // how long before the next wake-up to ask
+  for (int i = 0; i < NTP_REQUESTS && missed < 3; i++) {
+    int64_t offset, delayUs;
+    if (ntp_ask(sock, &server, &offset, &delayUs)) {
+      ESP_LOGD(TAG, "ntp answer after %u us, pause before %u us", (unsigned)delayUs, (unsigned)pauseUs);
+      answers++;
+      missed = 0;
+      if (delayUs < bestDelay) {
+        bestDelay = delayUs;
+        bestOffset = offset;
+      }
+      if (bestDelay <= NTP_GOOD_DELAY_US) break;
+      pauseUs += delayUs - aimUs;
+      while (pauseUs < 5000) pauseUs += 102400;
+      if (pauseUs > 1000000) pauseUs = 20000;
+      if (aimUs > 30000) aimUs -= 10000;
+      vTaskDelay(pdMS_TO_TICKS((uint32_t)(pauseUs / 1000)));
+    } else {
+      missed++;
     }
-    return;
   }
-  if (millis() - s_ntp_request_ms >= SNTP_INTERVAL_MS) ntp_request(true);
+  bd_net_bulk_transfer(false);
+  close(sock);
+
+  // A wrong time is worse than an old one, except when there is none yet.
+  if (!answers || (s_ntp_set && bestDelay > NTP_MAX_DELAY_US)) {
+    portENTER_CRITICAL(&s_ntp_mux);
+    s_ntp.rejected++;
+    portEXIT_CRITICAL(&s_ntp_mux);
+    return false;
+  }
+  ntp_set_clock(bestOffset, bestDelay, answers);
+  return true;
+}
+
+// Net task, while connected.
+static void ntp_tick() {
+  if (!s_ntp_wanted || ota_gs_busy()) return;
+  if ((int32_t)(millis() - s_ntp_next_ms) < 0) return;
+  const bool ok = ntp_sync();
+  s_ntp_next_ms = millis() + (ok ? NTP_INTERVAL_MS : NTP_RETRY_MS);
 }
 
 void bd_net_ntp_stats(BdNtpStats* out) {
@@ -440,26 +522,13 @@ void bd_net_ntp_stats(BdNtpStats* out) {
   portENTER_CRITICAL(&s_ntp_mux);
   *out = s_ntp;
   portEXIT_CRITICAL(&s_ntp_mux);
-  out->intervalS = SNTP_INTERVAL_MS / 1000;
+  out->intervalS = NTP_INTERVAL_MS / 1000;
 }
 
-static void start_sntp() {
-  if (s_sntp_started) return;
-  esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntpServer);
-  config.start = true;
-  config.server_from_dhcp = false;
-  config.sync_cb = on_sntp_sync;
-  // The first request goes out with the init: power save off before it.
-  ntp_request(false);
-  if (esp_netif_sntp_init(&config) == ESP_OK) {
-    esp_sntp_set_sync_interval(SNTP_LWIP_FALLBACK_MS);
-    s_sntp_started = true;
-    ESP_LOGI(TAG, "SNTP started against %s", ntpServer);
-  } else {
-    s_ntp_pending = false;
-    s_ntp_exact = false;
-    apply_power_save();
-  }
+static void start_ntp() {
+  if (s_ntp_wanted) return;
+  s_ntp_next_ms = millis();
+  s_ntp_wanted = true;
 }
 
 // --- scan -------------------------------------------------------------------
@@ -618,7 +687,7 @@ static void on_wifi_event(void*, esp_event_base_t base, int32_t id, void* data) 
     serializeJson(doc, out);
     bd_ws_broadcast(out);
 
-    start_sntp();
+    start_ntp();
     configureTimeZoneFromLocation();
     force_update_check = true;
     if (s_net_task) xTaskNotifyGive(s_net_task);

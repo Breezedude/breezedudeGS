@@ -274,6 +274,10 @@ static String build_report() {
     if (ntp.measured) {
       JsonObject n = doc["ntp"].to<JsonObject>();
       n["correction_ms"] = ntp.lastCorrectionMs;
+      n["delay_ms"] = ntp.lastDelayMs;
+      n["delay_max_ms"] = ntp.maxDelayMs;
+      n["answers"] = ntp.lastAnswers;
+      n["rejected"] = ntp.rejected;
       n["drift_ppm"] = ntp.lastDriftPpm;
       n["max_ms"] = ntp.maxCorrectionMs;
       n["interval_s"] = ntp.lastIntervalS;

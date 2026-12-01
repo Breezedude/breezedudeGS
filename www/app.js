@@ -453,7 +453,9 @@ function ntpText(n) {
   const every = `synced every ${Math.round(n.interval / 60)} min`;
   if (n.correctionMs === undefined) return every;
   const sign = n.correctionMs > 0 ? '+' : '';
-  return `${every}, last correction ${sign}${n.correctionMs} ms (${n.driftPpm} ppm), largest ${n.maxMs} ms`;
+  return `${every}, last correction ${sign}${n.correctionMs} ms (${n.driftPpm} ppm), largest ${n.maxMs} ms`
+    + (n.delayMs === undefined ? '' : `, accurate to ${Math.ceil(n.delayMs / 2)} ms`)
+    + (n.rejected ? `, ${n.rejected} attempts discarded` : '');
 }
 
 function renderDeviceInfo() {

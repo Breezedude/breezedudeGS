@@ -75,9 +75,6 @@ CONFIG_BT_ENABLED=n
 
 # --- HTTP server (web UI + websocket) -------------------------------------
 CONFIG_HTTPD_WS_SUPPORT=y
-# NTP every 5 minutes (net/bd_net.cpp sets it too): the FLARM/ADS-L windows
-# need the second to tens of milliseconds, the RC clock in light sleep drifts.
-CONFIG_LWIP_SNTP_UPDATE_DELAY=300000
 # ESP-IDF 5.5.x no longer runs the websocket URI handler for the handshake;
 # the station registers its clients in this callback instead (web/bd_http.cpp).
 CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
