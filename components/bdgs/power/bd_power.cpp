@@ -340,8 +340,33 @@ String bd_power_state_text() {
 #endif
 }
 
+static int64_t s_slept_us = 0;
+static portMUX_TYPE s_slept_mux = portMUX_INITIALIZER_UNLOCKED;
+
+#if CONFIG_BDGS_LIGHT_SLEEP && CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+// Called by the idle task right after each light sleep, interrupts off.
+static IRAM_ATTR esp_err_t on_light_sleep_exit(int64_t sleptUs, void*) {
+  portENTER_CRITICAL_SAFE(&s_slept_mux);
+  s_slept_us += sleptUs;
+  portEXIT_CRITICAL_SAFE(&s_slept_mux);
+  return ESP_OK;
+}
+#endif
+
+int64_t bd_power_slept_us() {
+  portENTER_CRITICAL(&s_slept_mux);
+  const int64_t slept = s_slept_us;
+  portEXIT_CRITICAL(&s_slept_mux);
+  return slept;
+}
+
 void bd_power_init() {
 #if CONFIG_BDGS_LIGHT_SLEEP
+#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+  esp_pm_sleep_cbs_register_config_t cbs = {};
+  cbs.exit_cb = on_light_sleep_exit;
+  esp_pm_light_sleep_register_cbs(&cbs);
+#endif
   esp_pm_config_t pm = {};
   pm.max_freq_mhz = CONFIG_BDGS_CPU_MAX_FREQ_MHZ;
   pm.min_freq_mhz = CONFIG_BDGS_CPU_MIN_FREQ_MHZ;

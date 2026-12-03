@@ -362,21 +362,23 @@ void bd_net_request_ap_restart() {
 // one request is that rhythm, so the next one is timed to go out shortly before
 // the station wakes again.
 //
-// Between syncs the clock is corrected for its own drift. In light sleep it is
-// off by 220-340 ppm (Prutting1 outdoors at 0 C, always slow), so the bulk of
-// it can be predicted: each sync measures the drift since the one before, an
-// average of these is applied in small steps (net task, every few seconds), and
-// a sync only has to remove what is left. Where that is still a lot - the
-// temperature changes, the station sleeps more or less than before - the next
-// sync comes sooner.
+// Between syncs the clock is corrected for its own drift. It drifts while the
+// chip is in light sleep, where time is counted on the internal RC oscillator:
+// 220-340 ppm slow (Prutting1 outdoors at 0 C), against 0-60 ppm awake. So
+// the drift is measured per time slept - a station that stays awake for a
+// while (web UI open, sensor update) would otherwise be corrected for sleep it
+// did not get. Each sync measures it since the one before, an average of
+// these is applied in small steps (net task, every few seconds), and a sync
+// only has to remove what is left. Where that is still a lot - the temperature
+// changes - the next sync comes sooner.
 #define NTP_INTERVAL_MS (5UL * 60UL * 1000UL)
 #define NTP_SHORT_INTERVAL_MS (150UL * 1000UL)  // after a large correction
 #define NTP_LARGE_CORRECTION_US 40000
 #define NTP_RETRY_MS 30000UL          // no usable answer
-// Drift estimate: measured over at least this long, a new value weighs this
-// much (two syncs of a few ms error each make 300 s noisy), and beyond the
+// Drift estimate: measured over at least this much sleep, a new value weighs
+// this much (two syncs of a few ms error each make 300 s noisy), and beyond the
 // limit it is not believed.
-#define NTP_DRIFT_MIN_INTERVAL_US (120LL * 1000000LL)
+#define NTP_DRIFT_MIN_SLEEP_US (120LL * 1000000LL)
 #define NTP_DRIFT_WEIGHT 0.3f
 #define NTP_DRIFT_LIMIT_PPM 2000.0f
 #define NTP_REQUESTS 8                // at most, in one go
@@ -396,11 +398,12 @@ static uint32_t s_ntp_next_ms = 0;
 
 static int64_t s_ntp_prev_us = 0;       // UTC at the previous sync, us
 static int64_t s_ntp_prev_mono_us = 0;  // esp_timer_get_time() then
+static int64_t s_ntp_prev_slept_us = 0; // bd_power_slept_us() then
 static bool s_ntp_large = false;        // the last sync moved the clock a lot
 
 // Net task only.
 static bool s_drift_valid = false;
-static float s_drift_ppm = 0;           // positive: the clock runs slow
+static float s_drift_ppm = 0;           // of the time slept; positive: the clock runs slow
 static int64_t s_drift_applied_us = 0;  // moved since the last sync
 static BdNtpStats s_ntp = {};
 static portMUX_TYPE s_ntp_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -462,12 +465,18 @@ static void ntp_set_clock(int64_t offsetUs, int64_t delayUs, int answers) {
   float drift = 0;
   bool driftMeasured = false;
   const int64_t elapsed = mono - s_ntp_prev_mono_us;
-  if (s_ntp_prev_us && elapsed >= NTP_DRIFT_MIN_INTERVAL_US) {
-    drift = (float)(utc - (s_ntp_prev_us + elapsed)) * 1e6f / (float)elapsed;
-    if (drift > -NTP_DRIFT_LIMIT_PPM && drift < NTP_DRIFT_LIMIT_PPM) {
-      s_drift_ppm = s_drift_valid ? s_drift_ppm + NTP_DRIFT_WEIGHT * (drift - s_drift_ppm) : drift;
-      s_drift_valid = true;
-      driftMeasured = true;
+  const int64_t sleptNow = bd_power_slept_us();
+  const int64_t slept = sleptNow - s_ntp_prev_slept_us;
+  if (s_ntp_prev_us && elapsed > 0) {
+    const int64_t off = utc - (s_ntp_prev_us + elapsed);
+    drift = (float)off * 1e6f / (float)elapsed;
+    driftMeasured = true;
+    if (slept >= NTP_DRIFT_MIN_SLEEP_US) {
+      const float perSleep = (float)off * 1e6f / (float)slept;
+      if (perSleep > -NTP_DRIFT_LIMIT_PPM && perSleep < NTP_DRIFT_LIMIT_PPM) {
+        s_drift_ppm = s_drift_valid ? s_drift_ppm + NTP_DRIFT_WEIGHT * (perSleep - s_drift_ppm) : perSleep;
+        s_drift_valid = true;
+      }
     }
   }
   s_drift_applied_us = 0;
@@ -487,6 +496,7 @@ static void ntp_set_clock(int64_t offsetUs, int64_t delayUs, int answers) {
   s_ntp.compPpm = s_drift_valid ? (int32_t)lroundf(s_drift_ppm) : 0;
   s_ntp_prev_us = utc;
   s_ntp_prev_mono_us = mono;
+  s_ntp_prev_slept_us = sleptNow;
   s_ntp.syncs++;
   s_ntp.lastSync = (uint32_t)tv.tv_sec;
   s_ntp.lastDelayMs = (uint32_t)(delayUs / 1000);
@@ -586,10 +596,10 @@ static void ntp_tick() {
 }
 
 // Net task, every pass, online or not: moves the clock by the drift expected
-// since the last sync, in steps of a millisecond or more.
+// for the sleep since the last sync, in steps of a millisecond or more.
 static void ntp_compensate() {
   if (!s_ntp_set || !s_drift_valid) return;
-  const int64_t due = (int64_t)((float)(esp_timer_get_time() - s_ntp_prev_mono_us) * s_drift_ppm / 1e6f);
+  const int64_t due = (int64_t)((float)(bd_power_slept_us() - s_ntp_prev_slept_us) * s_drift_ppm / 1e6f);
   const int64_t step = due - s_drift_applied_us;
   if (step > -1000 && step < 1000) return;
   struct timeval tv = {};

@@ -455,7 +455,7 @@ function ntpText(n) {
   if (n.correctionMs === undefined) return every;
   const sign = n.correctionMs > 0 ? '+' : '';
   return `${every}, last correction ${sign}${n.correctionMs} ms, largest ${n.maxMs} ms`
-    + `, drift ${n.driftPpm} ppm` + (n.compPpm ? ` (corrected for ${n.compPpm} ppm)` : '')
+    + `, drift ${n.driftPpm} ppm` + (n.compPpm ? ` (corrected: ${n.compPpm} ppm of the time asleep)` : '')
     + (n.delayMs === undefined ? '' : `, accurate to ${Math.ceil(n.delayMs / 2)} ms`)
     + (n.rejected ? `, ${n.rejected} attempts discarded` : '');
 }
