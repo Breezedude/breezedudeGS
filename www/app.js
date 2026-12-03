@@ -446,14 +446,16 @@ function applyBoard() {
   renderBattery();
 }
 
-// How far each NTP sync had to move the clock: the drift since the sync before.
+// How far each NTP sync had to move the clock: what was left of the drift
+// since the sync before after the station's own correction for it (compPpm).
 // The FLARM/ADS-L windows allow about 60 ms.
 function ntpText(n) {
   if (!n) return 'not synchronised';
   const every = `synced every ${Math.round(n.interval / 60)} min`;
   if (n.correctionMs === undefined) return every;
   const sign = n.correctionMs > 0 ? '+' : '';
-  return `${every}, last correction ${sign}${n.correctionMs} ms (${n.driftPpm} ppm), largest ${n.maxMs} ms`
+  return `${every}, last correction ${sign}${n.correctionMs} ms, largest ${n.maxMs} ms`
+    + `, drift ${n.driftPpm} ppm` + (n.compPpm ? ` (corrected for ${n.compPpm} ppm)` : '')
     + (n.delayMs === undefined ? '' : `, accurate to ${Math.ceil(n.delayMs / 2)} ms`)
     + (n.rejected ? `, ${n.rejected} attempts discarded` : '');
 }
