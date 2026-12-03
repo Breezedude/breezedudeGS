@@ -293,7 +293,6 @@ static String build_report() {
       n["drift_ppm"] = ntp.lastDriftPpm;
       n["max_ms"] = ntp.maxCorrectionMs;
       n["interval_s"] = ntp.lastIntervalS;
-      n["comp_ppm"] = ntp.compPpm;
     }
   }
   if (s_rolled_back[0]) doc["rolled_back"] = s_rolled_back;

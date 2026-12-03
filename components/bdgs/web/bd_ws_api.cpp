@@ -313,7 +313,6 @@ size_t bd_ws_status_json(char* out, size_t cap) {
         n["maxMs"] = ntp.maxCorrectionMs;
         n["delayMs"] = ntp.lastDelayMs;
         n["rejected"] = ntp.rejected;
-        n["compPpm"] = ntp.compPpm;
       }
     }
   }

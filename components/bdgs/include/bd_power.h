@@ -32,9 +32,5 @@ void bd_power_hold_awake(bool hold);
 // sensor update, whose timing against the sensor is a matter of milliseconds.
 void bd_power_full_speed(bool on);
 
-// Time spent in light sleep since boot, in microseconds. The clock drifts
-// mostly then (it runs on the internal RC oscillator), see bd_net.cpp.
-int64_t bd_power_slept_us();
-
 // Human readable reason the station is (not) sleeping, for the web UI.
 String bd_power_state_text();

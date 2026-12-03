@@ -27,8 +27,6 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # notification, so the idle task can drop the CPU into light sleep between
 # LoRa interrupts and WiFi beacons.
 CONFIG_PM_ENABLE=y
-# Counts the time in light sleep, the clock's drift is measured against it.
-CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
 CONFIG_PM_SLP_IRAM_OPT=y
 CONFIG_PM_RTOS_IDLE_OPT=y
 # Note on CONFIG_PM_SLP_DISABLE_GPIO: it isolates every GPIO during automatic

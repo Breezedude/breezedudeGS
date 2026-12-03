@@ -58,7 +58,6 @@ struct BdNtpStats {
   uint32_t maxDelayMs;
   uint32_t lastAnswers;       // answers the best one was picked from
   uint32_t rejected;          // attempts without an answer good enough
-  int32_t compPpm;            // drift the clock is corrected for between syncs, 0: none yet
 };
 void bd_net_ntp_stats(BdNtpStats* out);
 
